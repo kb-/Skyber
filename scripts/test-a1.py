@@ -6,9 +6,12 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
+import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -125,29 +128,166 @@ def process_resource_sample(pid: int) -> tuple[int, int, int]:
     return ticks * 1_000_000 // ticks_per_second, memory["VmRSS"], memory["VmHWM"]
 
 
+class WindowsPeerJob:
+    """Release camera descendants even if the runner has to terminate a peer."""
+
+    def __init__(self) -> None:
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [
+                ("per_process_user_time", ctypes.c_int64),
+                ("per_job_user_time", ctypes.c_int64),
+                ("flags", wintypes.DWORD),
+                ("minimum_working_set", ctypes.c_size_t),
+                ("maximum_working_set", ctypes.c_size_t),
+                ("active_process_limit", wintypes.DWORD),
+                ("affinity", ctypes.c_size_t),
+                ("priority_class", wintypes.DWORD),
+                ("scheduling_class", wintypes.DWORD),
+            ]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [
+                ("basic", BasicLimits), ("io_counters", ctypes.c_uint64 * 6),
+                ("process_memory", ctypes.c_size_t), ("job_memory", ctypes.c_size_t),
+                ("peak_process_memory", ctypes.c_size_t), ("peak_job_memory", ctypes.c_size_t),
+            ]
+
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        self.kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        self.kernel.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        self.kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self.kernel.OpenProcess.restype = wintypes.HANDLE
+        self.kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        self.handle = self.kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not self.kernel.SetInformationJobObject(
+            self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)
+        ):
+            error = ctypes.get_last_error()
+            self.close()
+            raise ctypes.WinError(error)
+
+    def assign(self, pid: int) -> None:
+        process = self.kernel.OpenProcess(0x0101, False, pid)  # SET_QUOTA | TERMINATE
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not self.kernel.AssignProcessToJobObject(self.handle, process):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            self.kernel.CloseHandle(process)
+
+    def close(self) -> None:
+        self.kernel.CloseHandle(self.handle)
+
+
+class GpuEngineCounter:
+    """Read the busiest GPU engine instance for each monitored process."""
+
+    def __init__(self) -> None:
+        self.pdh = ctypes.WinDLL("pdh")
+        self.query = wintypes.HANDLE()
+        self.counter = wintypes.HANDLE()
+        self.pdh.PdhOpenQueryW.argtypes = [
+            wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(wintypes.HANDLE),
+        ]
+        self.pdh.PdhAddEnglishCounterW.argtypes = [
+            wintypes.HANDLE, wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(wintypes.HANDLE),
+        ]
+        self.pdh.PdhCollectQueryData.argtypes = [wintypes.HANDLE]
+        self.pdh.PdhCloseQuery.argtypes = [wintypes.HANDLE]
+        self.pdh.PdhGetFormattedCounterArrayW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+        ]
+        if self.pdh.PdhOpenQueryW(None, 0, ctypes.byref(self.query)):
+            raise OSError("could not open Windows GPU counters")
+        if self.pdh.PdhAddEnglishCounterW(
+            self.query, r"\GPU Engine(*)\Utilization Percentage", 0, ctypes.byref(self.counter)
+        ):
+            self.close()
+            raise OSError("GPU Engine utilization counter is unavailable")
+
+    def close(self) -> None:
+        self.pdh.PdhCloseQuery(self.query)
+
+    def sample(self, pids: dict[str, int]) -> dict[str, float]:
+        class CounterItem(ctypes.Structure):
+            _fields_ = [
+                ("instance", wintypes.LPCWSTR), ("status", wintypes.DWORD),
+                ("percent", ctypes.c_double),
+            ]
+
+        if self.pdh.PdhCollectQueryData(self.query):
+            return {}
+        size, count = wintypes.DWORD(), wintypes.DWORD()
+        call = self.pdh.PdhGetFormattedCounterArrayW
+        fmt = 0x200  # PDH_FMT_DOUBLE
+        call(self.counter, fmt, ctypes.byref(size), ctypes.byref(count), None)
+        if not 0 < size.value <= 4 * 1024 * 1024:
+            return {}
+        buffer = ctypes.create_string_buffer(size.value)
+        if call(self.counter, fmt, ctypes.byref(size), ctypes.byref(count), buffer):
+            return {}
+        roles = {pid: role for role, pid in pids.items()}
+        samples: dict[str, float] = {}
+        for item in (CounterItem * count.value).from_buffer(buffer):
+            match = re.match(r"pid_(\d+)_", item.instance or "")
+            if match and item.status in (0, 1) and math.isfinite(item.percent):
+                role = roles.get(int(match[1]))
+                if role is not None:
+                    samples[role] = max(samples.get(role, 0), item.percent)
+        return samples
+
+
+HD_CHILD_MARKER = re.compile(rb"^SKYBER_HD child (ffmpeg|avconv) (\d+)\r?$", re.MULTILINE)
+
+
+def hd_child_pids(log: Path) -> dict[str, int]:
+    with log.open("rb") as stream:
+        return {name.decode("ascii"): int(pid)
+                for name, pid in HD_CHILD_MARKER.findall(stream.read(65_536))}
+
+
 def monitor_processes(
     processes: dict[str, subprocess.Popen[bytes]], timeout: float, interval: float = 0.5,
+    hd_log: Path | None = None,
+    gpu_counter: GpuEngineCounter | None = None,
+    gpu_samples: dict[str, list[float]] | None = None,
 ) -> dict[str, list[dict[str, int]]]:
     """Wait for peer processes while sampling their local CPU and memory use."""
     origin = time.monotonic_ns()
     samples: dict[str, list[dict[str, int]]] = {role: [] for role in processes}
     observed_peak_resident = {role: 0 for role in processes}
+    child_pids: dict[str, int] = {}
     next_sample = 0.0
     deadline = time.monotonic() + timeout
     while any(peer.poll() is None for peer in processes.values()):
         elapsed_us = (time.monotonic_ns() - origin) // 1000
         if elapsed_us / 1_000_000 >= next_sample:
-            for role, peer in processes.items():
-                if peer.poll() is not None:
-                    continue
+            if hd_log is not None and len(child_pids) < 2:
+                child_pids.update(hd_child_pids(hd_log))
+            pids = {role: peer.pid for role, peer in processes.items() if peer.poll() is None}
+            pids.update(child_pids)
+            if gpu_counter is not None and gpu_samples is not None:
+                for role, percent in gpu_counter.sample(pids).items():
+                    gpu_samples.setdefault(role, []).append(percent)
+            for role, pid in pids.items():
                 try:
-                    cpu_us, resident_bytes, peak_resident_bytes = process_resource_sample(peer.pid)
+                    cpu_us, resident_bytes, peak_resident_bytes = process_resource_sample(pid)
                 except (OSError, KeyError, ValueError):
                     continue
                 observed_peak_resident[role] = max(
-                    observed_peak_resident[role], resident_bytes, peak_resident_bytes
+                    observed_peak_resident.get(role, 0), resident_bytes, peak_resident_bytes
                 )
-                samples[role].append({
+                samples.setdefault(role, []).append({
                     "test_runner_timestamp_us": elapsed_us,
                     "process_cpu_us": cpu_us,
                     "resident_bytes": resident_bytes,
@@ -363,6 +503,126 @@ def verify_live_media(output: Path, *, stop_screen: bool) -> None:
     print("Live tracks and packet counts verified", flush=True)
 
 
+def distribution(values: list[float]) -> dict:
+    ordered = sorted(values)
+    if not ordered:
+        return {"count": 0}
+    return {
+        "count": len(ordered),
+        "p50": ordered[math.ceil(len(ordered) * 0.50) - 1],
+        "p95": ordered[math.ceil(len(ordered) * 0.95) - 1],
+        "max": ordered[-1],
+    }
+
+
+def summarize_hd_camera(output: Path) -> None:
+    source = "\n".join((output / name).read_text(encoding="utf-8", errors="replace")
+                       for name in ("listener.stderr", "avconv.stderr"))
+    frequency = ctypes.c_int64()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    require(bool(kernel.QueryPerformanceFrequency(ctypes.byref(frequency))) and frequency.value > 0,
+            "Windows performance clock frequency is unavailable")
+    stages: dict[str, dict[int, int]] = {
+        name: {} for name in ("ingress", "encoded", "send", "received", "decoded", "displayed")
+    }
+
+    def add(stage: str, pts: int, tick: int) -> None:
+        require(pts > 0 and tick > 0 and pts not in stages[stage],
+                f"invalid or duplicate {stage} timing for PTS {pts}")
+        stages[stage][pts] = tick
+
+    for stage, pts, tick in re.findall(
+        r"^SKYBER_HD (ingress|encoded|send) (\d+) (\d+)$", source, re.MULTILINE
+    ):
+        add(stage, int(pts), int(tick))
+    raw_counts = re.findall(r"^SKYBER_HD counts (\d+) (\d+) (\d+) (\d+)$",
+                            source, re.MULTILINE)
+    require(len(raw_counts) == 1, "missing avconv input counters")
+    input_frames, replaced, submitted, encoded = map(int, raw_counts[0])
+    sender = next(row for row in read_result(output, "listener")["tracks"]
+                  if row["track"] == "camera")
+    receiver = next(row for row in read_result(output, "initiator")["tracks"]
+                    if row["track"] == "camera")
+    metrics = receiver["upstream_vlc_metrics"]
+    require(metrics["stop_completed"], "VLC did not stop")
+    zero_pts_events = {stage: 0 for stage in ("received", "decoded", "displayed")}
+    for event in metrics["events"]:
+        if event["pts_us"] == 0:
+            zero_pts_events[event["stage"]] += 1
+        else:
+            add(event["stage"], event["pts_us"], event["callback_qpc"])
+    require(input_frames == len(stages["ingress"]) == submitted + replaced
+            and submitted == encoded == len(stages["encoded"]) == sender["sent_packets"]
+            and encoded == len(stages["send"]), "HD encoder frame counts do not reconcile")
+    require(stages["send"].keys() == stages["encoded"].keys()
+            and stages["encoded"].keys() <= stages["ingress"].keys(),
+            "avconv or Kymux changed an encoded capture PTS")
+    require(bool(stages["displayed"]), "VLC did not display video frames with a media PTS")
+    raw_resources = json.loads((output / "resource-samples.json").read_text(encoding="utf-8"))
+    process_summary = {
+        name: {"samples": len(rows), "last_sampled_cpu_ms": rows[-1]["process_cpu_us"] / 1000,
+               "peak_working_set_bytes": max(row["peak_resident_bytes"] for row in rows)}
+        for name, rows in raw_resources["processes"].items() if rows
+    }
+    require({"ffmpeg", "avconv"} <= process_summary.keys(), "missing capture child resource samples")
+
+    def milliseconds(delta: int) -> float:
+        return delta * 1000 / frequency.value
+
+    def cadence(events: dict[int, int], after: int | None = None) -> dict:
+        ticks = sorted(tick for tick in events.values() if after is None or tick >= after)
+        gaps = [milliseconds(right - left) for left, right in zip(ticks, ticks[1:])]
+        return {
+            "count": len(ticks),
+            "fps": 1000 * len(gaps) / sum(gaps) if sum(gaps) > 0 else None,
+            "frame_gap_ms": distribution(gaps),
+        }
+
+    latency = {}
+    for start, end in (("ingress", "encoded"), ("encoded", "send"),
+                       ("send", "received"), ("received", "decoded"),
+                       ("decoded", "displayed"), ("ingress", "displayed")):
+        matched = stages[start].keys() & stages[end].keys()
+        deltas = [stages[end][pts] - stages[start][pts] for pts in matched]
+        latency[f"{start}_to_{end}_callback_ms"] = {
+            **distribution([milliseconds(ticks) for ticks in deltas if ticks >= 0]),
+            "negative_samples": sum(ticks < 0 for ticks in deltas),
+            "start_without_end": len(stages[start]) - len(matched),
+            "end_without_start": len(stages[end]) - len(matched),
+        }
+    stable_display = cadence(stages["displayed"],
+                             min(stages["displayed"].values()) + frequency.value * 2)
+    gap = stable_display["frame_gap_ms"]
+    display_matches = stages["displayed"].keys() & stages["ingress"].keys()
+    first_display = min(display_matches, key=stages["displayed"].__getitem__) if display_matches else None
+    sealed = {
+        "clock_domain": "windows_query_performance_counter",
+        "clock_frequency_hz": frequency.value,
+        "format": "1920x1080 yuv420p; DirectShow MJPEG requested at 30 fps",
+        "counts": {"avconv_ingress": input_frames, "raw_replacements": replaced,
+                   "submitted": submitted, "encoded": encoded, "sent": sender["sent_packets"],
+                   **{stage: metrics[stage] for stage in ("received", "decoded", "displayed")}},
+        "configuration_pts_events": zero_pts_events,
+        "wall_clock_cadence": {stage: cadence(events) for stage, events in stages.items()},
+        "first_display_ingress_to_callback_ms": (
+            milliseconds(stages["displayed"][first_display] - stages["ingress"][first_display])
+            if first_display is not None else None
+        ),
+        "display_callback_cadence_after_two_seconds": stable_display,
+        "display_callback_cadence_target_met": (
+            stable_display["fps"] is not None and stable_display["fps"] >= 29.5
+            and gap["p95"] <= 50 and gap["max"] <= 100
+        ),
+        "latency": latency,
+        "resources": process_summary,
+        "gpu_engine_utilization": raw_resources["gpu_engine_utilization"],
+    }
+    (output / "camera-summary.json").write_text(json.dumps(sealed, indent=2) + "\n",
+                                                encoding="utf-8")
+    print(f"Kyber VLC displayed {metrics['displayed']} of {encoded} encoded frames. "
+          f"Camera metrics: {output / 'camera-summary.json'}", flush=True)
+
+
 def run_case(
     peer_exe: Path,
     output: Path,
@@ -379,6 +639,7 @@ def run_case(
     upstream_avconv_frames: int | None = None,
     upstream_vlc_video: bool = False,
     upstream_avconv_camera: bool = False,
+    upstream_ffmpeg: dict[str, str] | None = None,
 ) -> None:
     output.mkdir()
     with tempfile.TemporaryDirectory(prefix="skyber-a1-") as tmp, ExitStack() as cleanup:
@@ -405,6 +666,18 @@ def run_case(
         )
         fingerprint = fingerprint_line.split("=", maxsplit=1)[1].replace(":", "").strip()
         peers: dict[str, subprocess.Popen[bytes]] = {}
+        job = None
+        gpu_counter = None
+        gpu_samples: dict[str, list[float]] = {}
+        if upstream_ffmpeg is not None:
+            job = WindowsPeerJob()
+            cleanup.callback(job.close)
+            try:
+                gpu_counter = GpuEngineCounter()
+            except OSError:
+                pass
+            else:
+                cleanup.callback(gpu_counter.close)
         for role in ROLES:
             if role == "initiator" and failure == "timeout":
                 break
@@ -421,6 +694,11 @@ def run_case(
                 "screen_stop_ms": screen_stop,
                 "playback_drain_timeout_ms": 12000 if playback else 0,
             }
+            if upstream_ffmpeg is not None:
+                config["upstream_hd_trial"] = True
+                config["playback_drain_timeout_ms"] = 18_000
+                if role == "listener":
+                    config["upstream_ffmpeg"] = upstream_ffmpeg
             play = playback and role == "initiator"
             if play and audio_output is not None:
                 config["audio_output"] = audio_output
@@ -437,7 +715,7 @@ def run_case(
                 config["upstream_avconv_decode"] = True
             if upstream_vlc_video and role == "initiator":
                 config["upstream_vlc_video"] = True
-                config["playback_drain_timeout_ms"] = 12000
+                config["playback_drain_timeout_ms"] = 18_000 if upstream_ffmpeg else 12_000
             if role == "initiator" and failure == "auth":
                 config["secret"] = secrets.token_hex(24)
             if role == "initiator" and failure == "certificate":
@@ -466,6 +744,8 @@ def run_case(
             )
             peers[role] = peer
             cleanup.callback(stop_process, peer)
+            if job is not None:
+                job.assign(peer.pid)
             if role == "listener":
                 await_marker(work / "ready", peer, time.monotonic() + 5)
 
@@ -475,14 +755,36 @@ def run_case(
         timeout_seconds = (
             duration / 1000 + 85
             if capture is not None
+            else duration / 1000 + 35
+            if upstream_ffmpeg is not None
             else 35
             if playback or upstream_vlc_video
             else 20
         )
-        resources = monitor_processes(peers, timeout_seconds)
+        try:
+            resources = monitor_processes(
+                peers, timeout_seconds,
+                hd_log=output / "listener.stderr" if upstream_ffmpeg is not None else None,
+                gpu_counter=gpu_counter,
+                gpu_samples=gpu_samples,
+            )
+        finally:
+            if upstream_ffmpeg is not None:
+                for name in ("ffmpeg.stderr", "avconv.stderr"):
+                    source_log = listener / name
+                    if source_log.is_file():
+                        shutil.copyfile(source_log, output / name)
         (output / "resource-samples.json").write_text(json.dumps({
             "clock_domain": "test_runner_monotonic_us_since_launch",
             "processes": resources,
+            "gpu_engine_utilization": {
+                "method": "busiest reported GPU engine per process per sample",
+                "processes": {
+                    name: ({"samples": len(rows), "peak_percent": max(rows)}
+                           if (rows := gpu_samples.get(name)) else {"samples": 0})
+                    for name in resources
+                },
+            } if upstream_ffmpeg is not None else None,
         }, indent=2) + "\n", encoding="utf-8")
         if failure is None:
             verify_resource_samples(resources)
@@ -595,6 +897,11 @@ def main() -> None:
                         help="present synthetic Kymux video in Kyber's pinned VLC player")
     parser.add_argument("--upstream-avconv-camera", action="store_true",
                         help="capture a Windows webcam through Kyber avconv, Kymux and VLC")
+    parser.add_argument("--camera-source", choices=("media-foundation", "ffmpeg"),
+                        help="capture backend for --upstream-avconv-camera (default: media-foundation)")
+    parser.add_argument("--camera-device", help="DirectShow device name (default: c922 Pro Stream Webcam)")
+    parser.add_argument("--ffmpeg", type=Path, help="FFmpeg executable (default: ffmpeg.exe on PATH)")
+    parser.add_argument("--camera-duration", type=int, help="capture duration in seconds")
     parser.add_argument("--playback", action="store_true",
                         help="show the received test video using the existing A1 presentation helper")
     args = parser.parse_args()
@@ -603,11 +910,34 @@ def main() -> None:
     output = args.output / stamp
     output.mkdir(parents=True)
     print(f"Gate A1 results directory {output}", flush=True)
+    ffmpeg_source = args.camera_source == "ffmpeg"
+    require(args.upstream_avconv_camera or (args.camera_source is None
+            and args.camera_device is None and args.ffmpeg is None and args.camera_duration is None),
+            "camera options require --upstream-avconv-camera")
+    require(ffmpeg_source or (args.camera_device is None and args.ffmpeg is None),
+            "--camera-device and --ffmpeg require --camera-source ffmpeg")
     if args.upstream_avconv_camera:
-        require(args.upstream_vlc_presentation,
-                "--upstream-avconv-camera requires --upstream-vlc-presentation")
+        require(args.upstream_vlc_presentation and args.upstream_avconv_frames is None
+                and not args.playback, "camera proof requires upstream VLC and live camera input")
+        require(sys.platform == "win32", "upstream camera proof requires Windows")
+        duration = args.camera_duration
+        if duration is None:
+            duration = 15 if ffmpeg_source else 10
+        require(1 <= duration <= (300 if ffmpeg_source else 15), "invalid camera duration")
         case = output / "upstream-avconv-camera"
-        run_case(peer_exe, case, available_port(), "av", "listener", duration=10_000,
+        if ffmpeg_source:
+            executable = args.ffmpeg or shutil.which("ffmpeg.exe")
+            require(executable is not None, "FFmpeg is missing from PATH and --ffmpeg was omitted")
+            executable = Path(executable).resolve(strict=True)
+            require(executable.is_file(), "FFmpeg path is not an executable file")
+            run_case(peer_exe, case, available_port(), "av", "listener", duration=duration * 1000,
+                     upstream_vlc_video=True, upstream_ffmpeg={
+                         "executable": str(executable),
+                         "device": args.camera_device or "c922 Pro Stream Webcam",
+                     })
+            summarize_hd_camera(case)
+            return
+        run_case(peer_exe, case, available_port(), "av", "listener", duration=duration * 1000,
                  upstream_vlc_video=True, upstream_avconv_camera=True)
         sender = read_result(case, "listener")
         receiver = read_result(case, "initiator")

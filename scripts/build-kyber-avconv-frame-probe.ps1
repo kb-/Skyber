@@ -27,7 +27,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not copy the probe source into the build
 & docker cp $decoderSource "${container}:/tmp/avconv_packet_decode_probe.c"
 if ($LASTEXITCODE -ne 0) { throw 'Could not copy the decoder probe source into the builder.' }
 
-$buildSource = 'export PKG_CONFIG_LIBDIR=/tmp/skyber-rootfs/lib/pkgconfig; x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror $(x86_64-w64-mingw32-pkg-config --cflags libavconv) /tmp/avconv_frame_source_probe.c -o /tmp/skyber-avconv-frame-probe.exe $(x86_64-w64-mingw32-pkg-config --libs libavconv)'
+$buildSource = 'export PKG_CONFIG_LIBDIR=/tmp/skyber-rootfs/lib/pkgconfig; x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror $(x86_64-w64-mingw32-pkg-config --cflags libavconv libavformat) /tmp/avconv_frame_source_probe.c -o /tmp/skyber-avconv-frame-probe.exe $(x86_64-w64-mingw32-pkg-config --libs libavconv libavformat)'
 & docker exec $container bash -lc $buildSource
 if ($LASTEXITCODE -ne 0) { throw 'Kyber avconv source probe build failed.' }
 $buildDecoder = 'export PKG_CONFIG_LIBDIR=/tmp/skyber-rootfs/lib/pkgconfig; x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror $(x86_64-w64-mingw32-pkg-config --cflags libavconv) /tmp/avconv_packet_decode_probe.c -o /tmp/skyber-avconv-packet-decode-probe.exe $(x86_64-w64-mingw32-pkg-config --libs libavconv)'

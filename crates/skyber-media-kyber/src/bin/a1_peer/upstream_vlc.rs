@@ -1,15 +1,36 @@
 use std::{
     path::Path,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use kymux::{kycom::KyCom, types::VideoClientEndpoint};
+use serde::Serialize;
 use tokio::runtime::Builder;
 
-use crate::UpstreamVlcMetrics;
+use crate::{MAX_HD_FRAMES, UpstreamVlcMetrics, qpc};
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FrameStage {
+    Received,
+    Decoded,
+    Displayed,
+}
+
+#[derive(Serialize)]
+pub(super) struct FrameMetric {
+    stage: FrameStage,
+    pts_us: u64,
+    player_timestamp: i64,
+    callback_qpc: i64,
+}
 
 struct StderrLogger;
 
@@ -35,21 +56,30 @@ pub(super) async fn present(
     duration_ms: u64,
 ) -> Result<UpstreamVlcMetrics> {
     let progress = progress.to_owned();
-    tokio::task::spawn_blocking(move || {
+    let (cancel_on_drop, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let result = tokio::task::spawn_blocking(move || {
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
             .context("create Kyber VLC player runtime")?;
-        runtime.block_on(present_on_worker(endpoint, &progress, duration_ms))
+        runtime.block_on(present_on_worker(
+            endpoint,
+            &progress,
+            duration_ms,
+            cancelled,
+        ))
     })
     .await
-    .context("join Kyber VLC player worker")?
+    .context("join Kyber VLC player worker")?;
+    drop(cancel_on_drop);
+    result
 }
 
 async fn present_on_worker(
     endpoint: VideoClientEndpoint,
     progress: &Path,
     duration_ms: u64,
+    mut cancelled: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<UpstreamVlcMetrics> {
     use kyvlcplayer::{Player, PlayerEvent, PlayerMetric, VideoConfig, WindowHandle};
 
@@ -64,17 +94,27 @@ async fn present_on_worker(
     eprintln!("SKYBER_KYBER_VLC_URI {uri}");
     let _ = log::set_logger(&VLC_LOGGER);
     log::set_max_level(log::LevelFilter::Debug);
-    let (metric_tx, mut metric_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (metric_tx, mut metric_rx) = tokio::sync::mpsc::channel(512);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let callback_overflow = Arc::clone(&overflow);
     let listener = Box::new(move |event| match event {
-        PlayerEvent::Metric { data, .. } => {
-            let kind = match data {
-                PlayerMetric::FrameReceived => Some(0),
-                PlayerMetric::FrameDecoded => Some(1),
-                PlayerMetric::FrameDisplayed => Some(2),
+        PlayerEvent::Metric { pts, ts, data, .. } => {
+            let stage = match data {
+                PlayerMetric::FrameReceived => Some(FrameStage::Received),
+                PlayerMetric::FrameDecoded => Some(FrameStage::Decoded),
+                PlayerMetric::FrameDisplayed => Some(FrameStage::Displayed),
                 _ => None,
             };
-            if let Some(kind) = kind {
-                let _ = metric_tx.send(kind);
+            if let Some(stage) = stage {
+                let metric = qpc().map(|callback_qpc| FrameMetric {
+                    stage,
+                    pts_us: pts,
+                    player_timestamp: ts,
+                    callback_qpc,
+                });
+                if metric_tx.try_send(metric).is_err() {
+                    callback_overflow.store(true, Ordering::Relaxed);
+                }
             }
         }
         other => eprintln!("SKYBER_KYBER_VLC_EVENT {other:?}"),
@@ -96,36 +136,59 @@ async fn present_on_worker(
 
     let mut metrics = UpstreamVlcMetrics::default();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(duration_ms + 3_000);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(kind)) = tokio::time::timeout_at(deadline, metric_rx.recv()).await {
-            match kind {
-                0 => metrics.received += 1,
-                1 => metrics.decoded += 1,
-                2 => {
-                    metrics.displayed += 1;
-                    if metrics.displayed == 1 {
-                        std::fs::write(progress, b"displaying")
-                            .context("write VLC presentation progress marker")?;
+    let collect = async {
+        while tokio::time::Instant::now() < deadline {
+            ensure!(!window.is_closed(), "VLC preview window closed");
+            ensure!(
+                !overflow.load(Ordering::Relaxed),
+                "VLC metric queue overflowed"
+            );
+            let poll = (tokio::time::Instant::now() + Duration::from_millis(100)).min(deadline);
+            let event = tokio::select! {
+                _ = &mut cancelled => anyhow::bail!("VLC presentation cancelled"),
+                event = tokio::time::timeout_at(poll, metric_rx.recv()) => event,
+            };
+            match event {
+                Ok(Some(metric)) => {
+                    let metric = metric?;
+                    ensure!(
+                        metrics.events.len() < MAX_HD_FRAMES * 3,
+                        "excess VLC metrics"
+                    );
+                    match metric.stage {
+                        FrameStage::Received => metrics.received += 1,
+                        FrameStage::Decoded => metrics.decoded += 1,
+                        FrameStage::Displayed => {
+                            metrics.displayed += 1;
+                            if metrics.displayed == 1 {
+                                std::fs::write(progress, b"displaying")
+                                    .context("write VLC presentation progress marker")?;
+                            }
+                        }
                     }
+                    metrics.events.push(metric);
                 }
-                _ => unreachable!("metric channel contains only known frame metric ids"),
+                Ok(None) => break,
+                Err(_) => {}
             }
         }
+        Ok::<_, anyhow::Error>(())
     }
-    eprintln!(
-        "SKYBER_KYBER_VLC_METRICS received={} decoded={} displayed={}",
-        metrics.received, metrics.decoded, metrics.displayed
-    );
-    metrics.stop_completed = tokio::time::timeout(Duration::from_secs(3), player.stop_async())
-        .await
-        .context("timed out stopping pinned Kyber VLC player")?
-        .is_ok();
+    .await;
+    let stopped = tokio::time::timeout(Duration::from_secs(3), player.stop_async()).await;
+    drop(player);
     drop(kycom);
     drop(window);
+    collect?;
+    stopped
+        .context("timed out stopping pinned Kyber VLC player")?
+        .context("stop pinned Kyber VLC player")?;
     ensure!(
-        metrics.displayed > 0,
-        "Kyber VLC displayed no synthetic frames"
+        !overflow.load(Ordering::Relaxed),
+        "VLC metric queue overflowed"
     );
+    metrics.stop_completed = true;
+    ensure!(metrics.displayed > 0, "Kyber VLC displayed no frames");
     Ok(metrics)
 }
 
@@ -152,6 +215,12 @@ impl NativeVideoWindow {
         })
     }
 
+    fn is_closed(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| thread.is_finished())
+    }
+
     fn handle(&self) -> usize {
         self.handle
     }
@@ -159,14 +228,16 @@ impl NativeVideoWindow {
 
 impl Drop for NativeVideoWindow {
     fn drop(&mut self) {
-        unsafe {
-            // SAFETY: handle was created on the window thread and remains owned until this drop.
-            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                self.handle as _,
-                windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
-                0,
-                0,
-            );
+        if !self.is_closed() {
+            unsafe {
+                // SAFETY: this is the same-window-thread handle returned at creation.
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    self.handle as _,
+                    windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    0,
+                    0,
+                );
+            }
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

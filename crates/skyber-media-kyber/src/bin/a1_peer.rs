@@ -14,6 +14,7 @@ use skyber_media_kyber::{
     transport::{self, Inbound, LanAddress, Outbound, Role},
 };
 #[cfg(all(feature = "upstream-vlc-player", windows))]
+#[path = "a1_peer/upstream_vlc.rs"]
 mod upstream_vlc;
 use tokio::{
     sync::{mpsc, watch},
@@ -27,6 +28,8 @@ const MAX_RECEIVED_PACKETS: usize = 1000;
 const SUSTAINED_DURATION_MS: u64 = 900_000;
 // 15 minutes of 50 audio packets per second plus bounded headroom.
 const MAX_SUSTAINED_PACKETS: usize = 60_000;
+const MAX_HD_FRAMES: usize = 12_000;
+const HD_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 const AUDIO_RATE: u32 = 48_000;
 
 #[derive(Clone, Copy, Deserialize)]
@@ -91,6 +94,9 @@ struct Settings {
     upstream_avconv_decode: bool,
     #[serde(default)]
     upstream_avconv_camera: bool,
+    upstream_ffmpeg: Option<FfmpegCamera>,
+    #[serde(default)]
+    upstream_hd_trial: bool,
     #[serde(default)]
     upstream_vlc_video: bool,
     audio_output: Option<DeviceSelector>,
@@ -118,29 +124,42 @@ impl DeviceSelector {
     }
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FfmpegCamera {
+    executable: PathBuf,
+    device: String,
+    #[serde(skip)]
+    diagnostics: PathBuf,
+}
+
+#[derive(Clone)]
+enum AvconvSource {
+    Synthetic(usize),
+    MediaFoundation(u32),
+    Ffmpeg(FfmpegCamera),
+}
+
 #[derive(Clone)]
 enum Input {
     Synthetic,
-    UpstreamAvconvSynthetic(usize),
-    UpstreamAvconvCamera(u32),
+    UpstreamAvconv(AvconvSource),
     Device(DeviceSelector),
     ScreenPicker,
 }
 
 impl Settings {
     fn input(&self, track: Track) -> Input {
-        if track == Track::Camera && self.upstream_avconv_camera {
-            if let Some(DeviceSelector::Windows(index)) =
-                self.capture.as_ref().map(|cap| &cap.camera)
-            {
-                return Input::UpstreamAvconvCamera(*index);
+        if track == Track::Camera {
+            if let Some(config) = &self.upstream_ffmpeg {
+                return Input::UpstreamAvconv(AvconvSource::Ffmpeg(config.clone()));
             }
-            return Input::UpstreamAvconvCamera(0);
-        }
-        if track == Track::Camera
-            && let Some(frames) = self.upstream_avconv_frames
-        {
-            return Input::UpstreamAvconvSynthetic(frames);
+            if self.upstream_avconv_camera {
+                return Input::UpstreamAvconv(AvconvSource::MediaFoundation(0));
+            }
+            if let Some(frames) = self.upstream_avconv_frames {
+                return Input::UpstreamAvconv(AvconvSource::Synthetic(frames));
+            }
         }
         match (&self.capture, track) {
             (Some(capture), Track::Microphone) => Input::Device(capture.microphone.clone()),
@@ -153,10 +172,12 @@ impl Settings {
 
 impl Settings {
     fn load(directory: &Path) -> Result<Self> {
-        let config: Self = serde_json::from_slice(&std::fs::read(directory.join("peer.json"))?)
+        let mut config: Self = serde_json::from_slice(&std::fs::read(directory.join("peer.json"))?)
             .context("invalid A1 run configuration")?;
         let max_duration_ms = if config.sustained {
             SUSTAINED_DURATION_MS
+        } else if config.upstream_hd_trial {
+            300_000
         } else {
             15_000
         };
@@ -192,6 +213,30 @@ impl Settings {
                     && config.capture.is_none(),
                 "upstream avconv input requires a sending video peer, 1..=1000 frames and no live capture"
             );
+        }
+        ensure!(
+            !config.upstream_hd_trial
+                || (cfg!(windows)
+                    && matches!(config.profile, Profile::Av)
+                    && !config.sustained
+                    && config.capture.is_none()
+                    && config.upstream_avconv_frames.is_none()
+                    && !config.upstream_avconv_camera
+                    && !config.upstream_avconv_decode
+                    && (config.upstream_ffmpeg.is_some() != config.upstream_vlc_video)),
+            "1080p proof requires a Windows FFmpeg sender or VLC receiver"
+        );
+        if let Some(camera) = &mut config.upstream_ffmpeg {
+            ensure!(
+                config.upstream_hd_trial
+                    && config.direction.sends(config.role)
+                    && camera.executable.is_absolute()
+                    && !camera.device.trim().is_empty()
+                    && camera.device.len() <= 256
+                    && !camera.device.contains('\0'),
+                "invalid FFmpeg camera configuration"
+            );
+            camera.diagnostics = directory.to_path_buf();
         }
         ensure!(
             !config.upstream_avconv_camera
@@ -746,11 +791,8 @@ async fn capture_frames(
             command.args([if cfg!(windows) { "--screen" } else { "screen" }, &duration]);
         }
         Input::Synthetic => anyhow::bail!("synthetic input does not start a capture helper"),
-        Input::UpstreamAvconvSynthetic(_) => {
+        Input::UpstreamAvconv(_) => {
             anyhow::bail!("upstream avconv input uses its dedicated publisher")
-        }
-        Input::UpstreamAvconvCamera(_) => {
-            anyhow::bail!("upstream avconv camera input uses its dedicated publisher")
         }
     }
     let mut child = command
@@ -812,25 +854,8 @@ async fn publish(
     origin: Instant,
 ) -> Result<Observed> {
     let input = match input {
-        Input::UpstreamAvconvSynthetic(frames) => {
-            return publish_upstream_avconv(
-                (track, endpoint),
-                Some(frames),
-                None,
-                duration_ms,
-                origin,
-            )
-            .await;
-        }
-        Input::UpstreamAvconvCamera(index) => {
-            return publish_upstream_avconv(
-                (track, endpoint),
-                None,
-                Some(index),
-                duration_ms,
-                origin,
-            )
-            .await;
+        Input::UpstreamAvconv(source) => {
+            return publish_upstream_avconv((track, endpoint), source, duration_ms, origin).await;
         }
         input => input,
     };
@@ -891,101 +916,23 @@ async fn publish(
     })
 }
 
-async fn publish_upstream_avconv(
-    (track, endpoint): Outbound,
-    frames: Option<usize>,
-    camera_device: Option<u32>,
-    duration_ms: u64,
-    origin: Instant,
-) -> Result<Observed> {
-    use std::process::Stdio;
-    use tokio::{io::AsyncReadExt, process::Command};
+struct AvconvRecord {
+    kind: u8,
+    pts_us: u64,
+    is_key: bool,
+    payload: Vec<u8>,
+}
 
-    ensure!(
-        track == Track::Camera,
-        "upstream avconv spike supports webcam video only"
-    );
-    ensure!(
-        cfg!(windows),
-        "upstream avconv probe is currently built for Windows only"
-    );
-    let executable = std::env::current_exe()?.with_file_name("skyber-avconv-frame-probe.exe");
-    let mut avconv = Command::new(executable);
-    avconv.arg("--emit");
-    if let Some(frames) = frames {
-        avconv.args(["--synthetic", &frames.to_string()]);
-    }
-    let mut child = avconv
-        .stdin(if camera_device.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("start pinned Kyber avconv video probe")?;
-    let mut stdout = child.stdout.take().context("missing avconv output pipe")?;
-    let mut stderr = child.stderr.take().context("missing avconv log pipe")?;
-    let stderr_task = tokio::spawn(async move {
-        let mut output = Vec::new();
-        stderr.read_to_end(&mut output).await?;
-        Ok::<_, std::io::Error>(output)
-    });
-    let camera_feed = if let Some(index) = camera_device {
-        let capture = std::env::current_exe()?.with_file_name("skyber-windows-capture.exe");
-        let mut capture = Command::new(capture)
-            .args([
-                "--stream",
-                "camera",
-                &index.to_string(),
-                &duration_ms.to_string(),
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("start Windows camera capture helper")?;
-        let mut capture_stdout = capture.stdout.take().context("missing camera frame pipe")?;
-        let mut capture_stderr = capture.stderr.take().context("missing camera log pipe")?;
-        let mut avconv_stdin = child.stdin.take().context("missing avconv input pipe")?;
-        Some(tokio::spawn(async move {
-            let copy = tokio::io::copy(&mut capture_stdout, &mut avconv_stdin).await;
-            drop(avconv_stdin);
-            let capture_status = capture.wait().await?;
-            let mut diagnostics = Vec::new();
-            capture_stderr.read_to_end(&mut diagnostics).await?;
-            if !diagnostics.is_empty() {
-                eprint!("{}", String::from_utf8_lossy(&diagnostics));
-            }
-            copy?;
-            anyhow::ensure!(
-                capture_status.success(),
-                "camera capture helper failed with {capture_status}"
-            );
-            Ok::<(), anyhow::Error>(())
-        }))
-    } else {
-        None
-    };
+async fn read_avconv_record(
+    stdout: &mut (impl tokio::io::AsyncRead + Unpin),
+    stall_timeout: Duration,
+) -> Result<Option<AvconvRecord>> {
+    use tokio::io::AsyncReadExt;
 
-    let mut magic = [0; 8];
-    stdout
-        .read_exact(&mut magic)
-        .await
-        .context("read avconv stream signature")?;
-    ensure!(&magic == b"SKYAVC01", "invalid avconv stream signature");
-    let mut protocol = endpoint.ready().await?;
-    let mut codec_config_received = false;
-    let mut sent_packets = 0_u32;
-    let mut last_pts_us = 0_u64;
-    let mut timings = Vec::with_capacity(frames.unwrap_or(1500));
-
-    loop {
-        let record_type = match stdout.read_u8().await {
+    timeout(stall_timeout, async {
+        let kind = match stdout.read_u8().await {
             Ok(value) => value,
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
             Err(error) => return Err(error).context("read avconv record type"),
         };
         let mut rest = [0; 13];
@@ -996,16 +943,12 @@ async fn publish_upstream_avconv(
         let pts_us = u64::from_le_bytes(rest[..8].try_into()?);
         ensure!(rest[8] <= 1, "invalid avconv keyframe flag");
         let is_key = rest[8] != 0;
-        ensure!(
-            record_type == 1 || record_type == 2,
-            "unknown avconv record type"
-        );
-        let size = u32::from_le_bytes(rest[9..13].try_into()?) as usize;
-        let limit = if record_type == 1 {
-            MAX_CONFIG
-        } else {
-            MAX_PACKET
+        let limit = match kind {
+            1 => MAX_CONFIG,
+            2 => MAX_PACKET,
+            _ => anyhow::bail!("unknown avconv record type"),
         };
+        let size = u32::from_le_bytes(rest[9..13].try_into()?) as usize;
         ensure!(
             size > 0 && size <= limit,
             "avconv record size exceeds its bound"
@@ -1015,69 +958,281 @@ async fn publish_upstream_avconv(
             .read_exact(&mut payload)
             .await
             .context("read avconv packet payload")?;
+        Ok(Some(AvconvRecord {
+            kind,
+            pts_us,
+            is_key,
+            payload,
+        }))
+    })
+    .await
+    .context("avconv output stalled")?
+}
 
-        match record_type {
-            1 => {
-                ensure!(
-                    !codec_config_received && sent_packets == 0 && pts_us == 0 && !is_key,
-                    "invalid or repeated avconv codec configuration"
-                );
-                protocol
-                    .send(types::AVPacket::Codec(types::CodecPacket {
-                        header: types::CodecPacketHeader {
-                            codec: codec(Track::Camera),
-                            rotation: 0,
-                            frame_size: 0,
-                        },
-                    }))
-                    .await?;
-                protocol
-                    .send(media(0, Bytes::from(payload), true, false)?)
-                    .await?;
-                codec_config_received = true;
-            }
-            2 => {
-                ensure!(
-                    codec_config_received,
-                    "avconv media preceded codec configuration"
-                );
-                ensure!(
-                    frames.is_none_or(|count| {
-                        sent_packets < count as u32 && pts_us <= (count as u64 * 1_000_000 / 15) + 1
-                    }),
-                    "avconv emitted more frames or a timestamp beyond the requested source"
-                );
-                ensure!(pts_us > last_pts_us, "avconv timestamps are not increasing");
-                tokio::time::sleep(Duration::from_micros(pts_us).saturating_sub(origin.elapsed()))
-                    .await;
-                let mut timing = TimingSample {
-                    packet_id_us: pts_us,
-                    ..TimingSample::default()
-                };
-                timing.transport_send_start_us = Some(elapsed_micros(origin)?);
-                protocol
-                    .send(media(pts_us, Bytes::from(payload), false, is_key)?)
-                    .await?;
-                timing.transport_send_end_us = Some(elapsed_micros(origin)?);
-                timings.push(timing);
-                last_pts_us = pts_us;
-                sent_packets += 1;
-            }
-            _ => anyhow::bail!("unsupported avconv record type {record_type}"),
-        }
-    }
+async fn publish_upstream_avconv(
+    (track, endpoint): Outbound,
+    source: AvconvSource,
+    duration_ms: u64,
+    origin: Instant,
+) -> Result<Observed> {
+    use std::process::Stdio;
+    use tokio::{io::AsyncReadExt, process::Command};
 
     ensure!(
-        codec_config_received && frames.is_none_or(|count| sent_packets == count as u32),
-        "avconv did not emit the requested configured video frame count"
+        track == Track::Camera && cfg!(windows),
+        "upstream camera proof requires Windows"
     );
-    if let Some(camera_feed) = camera_feed {
-        camera_feed.await.context("join camera capture feed")??;
+    let mut protocol = endpoint
+        .ready()
+        .await
+        .context("open avconv camera endpoint")?;
+    let executable = std::env::current_exe()?.with_file_name("skyber-avconv-frame-probe.exe");
+    let mut avconv = Command::new(executable);
+    avconv
+        .arg("--emit")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    let frames = match &source {
+        AvconvSource::Synthetic(frames) => {
+            avconv
+                .args(["--synthetic", &frames.to_string()])
+                .stdin(Stdio::null());
+            Some(*frames)
+        }
+        AvconvSource::MediaFoundation(_) => {
+            avconv.stdin(Stdio::piped());
+            None
+        }
+        AvconvSource::Ffmpeg(_) => {
+            avconv.arg("--nut-hd");
+            None
+        }
+    };
+    let hd = matches!(&source, AvconvSource::Ffmpeg(_));
+    // Drop the capture child before the encoder when the peer task is aborted.
+    let mut child;
+    let mut capture = if let AvconvSource::Ffmpeg(camera) = &source {
+        let capture_log = std::fs::File::create(camera.diagnostics.join("ffmpeg.stderr"))?;
+        let encoder_log = std::fs::File::create(camera.diagnostics.join("avconv.stderr"))?;
+        avconv.stderr(Stdio::from(encoder_log));
+        let device = format!("video={}", camera.device);
+        let duration = format!("{duration_ms}ms");
+        let (reader, writer) = std::io::pipe().context("create FFmpeg raw video pipe")?;
+        let child = Command::new(&camera.executable)
+            .args([
+                "-hide_banner",
+                "-nostdin",
+                "-nostats",
+                "-f",
+                "dshow",
+                "-video_size",
+                "1920x1080",
+                "-framerate",
+                "30",
+                "-vcodec",
+                "mjpeg",
+                "-i",
+                &device,
+                "-an",
+                "-t",
+                &duration,
+                "-c:v",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base",
+                "demux",
+                "-threads:v",
+                "1",
+                "-f",
+                "nut",
+                "-flush_packets",
+                "1",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(writer))
+            .stderr(Stdio::from(capture_log))
+            .kill_on_drop(true)
+            .spawn()
+            .context("start FFmpeg DirectShow capture")?;
+        if let Some(pid) = child.id() {
+            eprintln!("SKYBER_HD child ffmpeg {pid}");
+        }
+        avconv.stdin(Stdio::from(reader));
+        Some(child)
+    } else {
+        None
+    };
+    child = match avconv.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(capture) = &mut capture {
+                let _ = capture.kill().await;
+            }
+            return Err(error).context("start pinned Kyber avconv video probe");
+        }
+    };
+    if hd && let Some(pid) = child.id() {
+        eprintln!("SKYBER_HD child avconv {pid}");
     }
-    let exit = child.wait().await.context("wait for avconv probe")?;
-    let diagnostic = stderr_task.await.context("join avconv log reader")??;
-    eprint!("{}", String::from_utf8_lossy(&diagnostic));
-    ensure!(exit.success(), "Kyber avconv probe failed with {exit}");
+    let mut stdout = child.stdout.take().context("missing avconv output pipe")?;
+    let mut mf_stdout = None;
+    let mut mf_stdin = None;
+    if let AvconvSource::MediaFoundation(index) = source {
+        let caster = std::env::current_exe()?.with_file_name("skyber-windows-capture.exe");
+        let mut helper = Command::new(caster)
+            .args([
+                "--stream",
+                "camera",
+                &index.to_string(),
+                &duration_ms.to_string(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .context("start Windows camera capture helper")?;
+        mf_stdout = helper.stdout.take();
+        mf_stdin = child.stdin.take();
+        capture = Some(helper);
+    }
+
+    let send = async {
+        let mut magic = [0; 8];
+        timeout(HD_STALL_TIMEOUT, stdout.read_exact(&mut magic))
+            .await
+            .context("avconv did not start in five seconds")?
+            .context("read avconv stream signature")?;
+        ensure!(&magic == b"SKYAVC01", "invalid avconv stream signature");
+        let mut codec_config_received = false;
+        let mut sent_packets = 0_u32;
+        let mut last_pts_us = 0_u64;
+        let mut timings = Vec::with_capacity(frames.unwrap_or(1500));
+
+        while let Some(AvconvRecord {
+            kind,
+            pts_us,
+            is_key,
+            payload,
+        }) = read_avconv_record(&mut stdout, HD_STALL_TIMEOUT).await?
+        {
+            match kind {
+                1 => {
+                    ensure!(
+                        !codec_config_received && sent_packets == 0 && pts_us == 0 && !is_key,
+                        "invalid or repeated avconv codec configuration"
+                    );
+                    timeout(
+                        HD_STALL_TIMEOUT,
+                        protocol.send(types::AVPacket::Codec(types::CodecPacket {
+                            header: types::CodecPacketHeader {
+                                codec: codec(Track::Camera),
+                                rotation: 0,
+                                frame_size: 0,
+                            },
+                        })),
+                    )
+                    .await??;
+                    timeout(
+                        HD_STALL_TIMEOUT,
+                        protocol.send(media(0, Bytes::from(payload), true, false)?),
+                    )
+                    .await??;
+                    codec_config_received = true;
+                }
+                2 => {
+                    ensure!(
+                        codec_config_received,
+                        "avconv media preceded codec configuration"
+                    );
+                    ensure!(
+                        frames.is_none_or(|count| {
+                            sent_packets < count as u32
+                                && pts_us <= (count as u64 * 1_000_000 / 15) + 1
+                        }),
+                        "avconv emitted more frames or a timestamp beyond the requested source"
+                    );
+                    ensure!(pts_us > last_pts_us, "avconv timestamps are not increasing");
+                    ensure!(timings.len() < MAX_HD_FRAMES, "excess avconv output");
+                    if !hd {
+                        tokio::time::sleep(
+                            Duration::from_micros(pts_us).saturating_sub(origin.elapsed()),
+                        )
+                        .await;
+                    }
+                    if hd {
+                        eprintln!("SKYBER_HD send {pts_us} {}", qpc()?);
+                    }
+                    let mut timing = TimingSample {
+                        packet_id_us: pts_us,
+                        ..TimingSample::default()
+                    };
+                    timing.transport_send_start_us = Some(elapsed_micros(origin)?);
+                    timeout(
+                        HD_STALL_TIMEOUT,
+                        protocol.send(media(pts_us, Bytes::from(payload), false, is_key)?),
+                    )
+                    .await
+                    .context("avconv Kymux send stalled")??;
+                    timing.transport_send_end_us = Some(elapsed_micros(origin)?);
+                    timings.push(timing);
+                    last_pts_us = pts_us;
+                    sent_packets += 1;
+                }
+                _ => anyhow::bail!("unsupported avconv record type {kind}"),
+            }
+        }
+
+        ensure!(
+            codec_config_received
+                && sent_packets > 0
+                && frames.is_none_or(|count| sent_packets == count as u32),
+            "avconv did not emit the requested configured video frame count"
+        );
+        Ok::<_, anyhow::Error>((timings, sent_packets))
+    };
+    let feed = async {
+        if let (Some(mut read), Some(mut write)) = (mf_stdout, mf_stdin) {
+            tokio::io::copy(&mut read, &mut write)
+                .await
+                .context("forward Media Foundation input")?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let result = tokio::try_join!(send, feed);
+    let (timings, sent_packets) = match result {
+        Ok((result, ())) => result,
+        Err(error) => {
+            if let Some(capture) = &mut capture {
+                let _ = capture.kill().await;
+            }
+            let _ = child.kill().await;
+            return Err(error);
+        }
+    };
+    if let Some(capture) = &mut capture {
+        let status = match timeout(HD_STALL_TIMEOUT, capture.wait()).await {
+            Ok(status) => status?,
+            Err(error) => {
+                let _ = capture.kill().await;
+                let _ = child.kill().await;
+                return Err(error).context("camera capture did not exit after EOF");
+            }
+        };
+        ensure!(status.success(), "camera source failed with {status}");
+    }
+    let status = match timeout(HD_STALL_TIMEOUT, child.wait()).await {
+        Ok(status) => status?,
+        Err(error) => {
+            let _ = child.kill().await;
+            return Err(error).context("avconv did not exit after EOF");
+        }
+    };
+    ensure!(status.success(), "Kyber avconv probe failed with {status}");
     let summary = timing_summary(&timings);
     Ok(Observed {
         track: track.label(),
@@ -1089,12 +1244,30 @@ async fn publish_upstream_avconv(
     })
 }
 
+fn qpc() -> Result<i64> {
+    #[cfg(windows)]
+    {
+        let mut value = 0;
+        // SAFETY: QueryPerformanceCounter writes one i64 to this live stack slot.
+        ensure!(
+            unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut value) }
+                != 0,
+            "could not read Windows performance counter"
+        );
+        Ok(value)
+    }
+    #[cfg(not(windows))]
+    anyhow::bail!("Windows performance counter is unavailable")
+}
+
 #[derive(Default, Serialize)]
 struct UpstreamVlcMetrics {
     received: u32,
     decoded: u32,
     displayed: u32,
     stop_completed: bool,
+    #[cfg(all(feature = "upstream-vlc-player", windows))]
+    events: Vec<upstream_vlc::FrameMetric>,
 }
 
 #[derive(Default, Serialize)]
@@ -1616,6 +1789,10 @@ async fn run(
     upstream_vlc: bool,
 ) -> Result<()> {
     let config = Settings::load(directory)?;
+    ensure!(
+        !config.upstream_hd_trial || !lan,
+        "1080p proof is localhost only"
+    );
     let upstream_vlc_video = config.upstream_vlc_video || upstream_vlc;
     ensure!(
         !upstream_vlc_video
@@ -1760,7 +1937,7 @@ async fn run(
                 let remote_ready = (track == Track::Screen)
                     .then(|| remote_screen_ready.clone())
                     .flatten();
-                let max_received_packets = if config.sustained {
+                let max_received_packets = if config.sustained || config.upstream_hd_trial {
                     MAX_SUSTAINED_PACKETS
                 } else {
                     MAX_RECEIVED_PACKETS
@@ -1779,7 +1956,8 @@ async fn run(
                             remote_screen_ready: remote_ready,
                             upstream_avconv_decode,
                             upstream_vlc_video: upstream_vlc_video && track == Track::Camera,
-                            duration_ms: config.duration_ms,
+                            duration_ms: config.duration_ms
+                                + if config.upstream_hd_trial { 5_000 } else { 0 },
                         },
                     )
                     .await
@@ -1851,6 +2029,29 @@ mod timing_tests {
         parse_video_presentation_event, parse_video_superseded_event, percentiles,
         presentation_summary, timing_summary, transport_report,
     };
+
+    #[tokio::test]
+    async fn stalled_and_truncated_avconv_records_fail() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut producer, mut consumer) = tokio::io::duplex(16);
+        let error = super::read_avconv_record(&mut consumer, std::time::Duration::from_millis(10))
+            .await
+            .err()
+            .expect("pending stream must time out");
+        assert!(error.to_string().contains("avconv output stalled"));
+
+        producer
+            .write_all(&[2, 1])
+            .await
+            .expect("write partial record");
+        drop(producer);
+        let error = super::read_avconv_record(&mut consumer, std::time::Duration::from_secs(1))
+            .await
+            .err()
+            .expect("partial stream must fail");
+        assert!(error.to_string().contains("read avconv record header"));
+    }
 
     #[test]
     fn parse_correlated_video_presentation_event() {
