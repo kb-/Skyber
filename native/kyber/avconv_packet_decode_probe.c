@@ -15,8 +15,10 @@
 #include <libavconv/params.h>
 
 #include <errno.h>
+#ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +34,7 @@ typedef struct DecodeGraph {
     AVConvDecoder *decoder;
     AVConvDSink *sink;
     int started;
+    int opus;
 } DecodeGraph;
 
 typedef struct DecodeStats {
@@ -39,6 +42,7 @@ typedef struct DecodeStats {
     uint64_t frames;
     uint64_t last_pts;
     uint64_t checksum;
+    uint64_t samples;
 } DecodeStats;
 
 static void report_av_error(const char *operation, int status) {
@@ -76,6 +80,17 @@ static int drain_frames(DecodeGraph *graph, DecodeStats *stats) {
         }
         if (data && data->type == AVCONV_DSINK_FRAME && data->frame) {
             const AVFrame *frame = data->frame;
+            if (graph->opus) {
+                if (frame->nb_samples <= 0 || frame->sample_rate != 48000 ||
+                    frame->ch_layout.nb_channels <= 0 || !frame->data[0]) {
+                    av_refstruct_unref(&data);
+                    return -1;
+                }
+                stats->samples += (unsigned)frame->nb_samples;
+                ++stats->frames;
+                av_refstruct_unref(&data);
+                continue;
+            }
             if (frame->width <= 0 || frame->height <= 0 || frame->linesize[0] <= 0 ||
                 !frame->data[0]) {
                 fprintf(stderr, "avconv decoder returned an invalid video frame\n");
@@ -126,9 +141,10 @@ static int pump_to_end(DecodeGraph *graph, DecodeStats *stats) {
 
 static int create_graph(DecodeGraph *graph) {
     int status;
-    const AVCodec *h264_decoder = avcodec_find_decoder_by_name("h264");
-    if (!h264_decoder) {
-        fprintf(stderr, "pinned avconv build has no H.264 software decoder\n");
+    enum AVMediaType media_type = graph->opus ? AVMEDIA_TYPE_AUDIO : AVMEDIA_TYPE_VIDEO;
+    const AVCodec *decoder = avcodec_find_decoder_by_name(graph->opus ? "opus" : "h264");
+    if (!decoder) {
+        fprintf(stderr, "pinned avconv build has no requested software decoder\n");
         return -1;
     }
     graph->context = avconv_alloc();
@@ -137,19 +153,21 @@ static int create_graph(DecodeGraph *graph) {
         return -1;
     }
     status = avconv_dsrc_create(graph->context, &graph->source,
-                                AVCONV_HANDLE_PAYLOAD_PACKET, AVMEDIA_TYPE_VIDEO, 0);
+                                AVCONV_HANDLE_PAYLOAD_PACKET, media_type, 0);
     if (status < 0) goto fail;
     status = avconv_dsrc_init(graph->source);
     if (status < 0) goto fail;
     status = avconv_dec_create(graph->context, &graph->decoder,
-                               h264_decoder, 0);
+                               decoder, 0);
     if (status < 0) goto fail;
-    graph->decoder->params->flags = AVCONV_DECODER_FLAG_FRAMERATE_FORCED;
-    graph->decoder->params->framerate = (AVRational){15, 1};
+    if (!graph->opus) {
+        graph->decoder->params->flags = AVCONV_DECODER_FLAG_FRAMERATE_FORCED;
+        graph->decoder->params->framerate = (AVRational){15, 1};
+    }
     status = avconv_dec_init(graph->decoder);
     if (status < 0) goto fail;
     status = avconv_dsink_create(graph->context, &graph->sink,
-                                 AVCONV_HANDLE_PAYLOAD_FRAME, AVMEDIA_TYPE_VIDEO, 0);
+                                 AVCONV_HANDLE_PAYLOAD_FRAME, media_type, 0);
     if (status < 0) goto fail;
     status = avconv_dsink_init(graph->sink);
     if (status < 0) goto fail;
@@ -186,10 +204,21 @@ static int submit_codec_params(DecodeGraph *graph, const uint8_t *data,
         fprintf(stderr, "could not allocate H.264 codec parameters\n");
         return -1;
     }
-    params->codec_par->codec_type = AVMEDIA_TYPE_VIDEO;
-    params->codec_par->codec_id = AV_CODEC_ID_H264;
-    params->codec_par->width = 320;
-    params->codec_par->height = 180;
+    if (graph->opus) {
+        if (size < 19 || memcmp(data, "OpusHead", 8) != 0 || (data[9] != 1 && data[9] != 2)) {
+            avconv_codec_params_free(&params);
+            return -1;
+        }
+        params->codec_par->codec_type = AVMEDIA_TYPE_AUDIO;
+        params->codec_par->codec_id = AV_CODEC_ID_OPUS;
+        params->codec_par->sample_rate = 48000;
+        av_channel_layout_default(&params->codec_par->ch_layout, data[9]);
+    } else {
+        params->codec_par->codec_type = AVMEDIA_TYPE_VIDEO;
+        params->codec_par->codec_id = AV_CODEC_ID_H264;
+        params->codec_par->width = 320;
+        params->codec_par->height = 180;
+    }
     params->codec_par->extradata = av_mallocz((size_t)size + AV_INPUT_BUFFER_PADDING_SIZE);
     if (!params->codec_par->extradata) {
         avconv_codec_params_free(&params);
@@ -198,7 +227,7 @@ static int submit_codec_params(DecodeGraph *graph, const uint8_t *data,
     }
     memcpy(params->codec_par->extradata, data, size);
     params->codec_par->extradata_size = (int)size;
-    params->time_base = (AVRational){1, 15};
+    params->time_base = graph->opus ? (AVRational){1, 48000} : (AVRational){1, 15};
     for (;;) {
         int status = avconv_dsrc_send_codec_params(graph->source, &params, 0);
         if (status != AVERROR(EAGAIN)) {
@@ -227,8 +256,8 @@ static int submit_packet(DecodeGraph *graph, const uint8_t *data, uint32_t size,
         return -1;
     }
     memcpy(packet->data, data, size);
-    packet->pts = av_rescale_q((int64_t)pts_us, (AVRational){1, 1000000},
-                               (AVRational){1, 15});
+    packet->time_base = graph->opus ? (AVRational){1, 48000} : (AVRational){1, 15};
+    packet->pts = av_rescale_q((int64_t)pts_us, AV_TIME_BASE_Q, packet->time_base);
     packet->dts = packet->pts;
     if (is_key) packet->flags |= AV_PKT_FLAG_KEY;
     for (;;) {
@@ -245,10 +274,11 @@ static int submit_packet(DecodeGraph *graph, const uint8_t *data, uint32_t size,
         return -1;
     }
     ++stats->packets;
+    av_packet_free(&packet);
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     static const uint8_t expected_magic[8] = {'S', 'K', 'Y', 'A', 'V', 'C', '0', '1'};
     DecodeGraph graph = {0};
     DecodeStats stats = {0};
@@ -256,12 +286,16 @@ int main(void) {
     int result = 1;
     int got_config = 0;
     uint64_t last_packet_pts = 0;
+    if (argc == 2 && strcmp(argv[1], "--opus") == 0) graph.opus = 1;
+    else if (argc != 1) return 64;
 
+#ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) == -1 ||
         _setmode(_fileno(stdout), _O_BINARY) == -1) {
         perror("setting binary probe streams");
         return 1;
     }
+#endif
     if (read_exact(magic, sizeof(magic), 0) < 0 ||
         memcmp(magic, expected_magic, sizeof(magic)) != 0) {
         fprintf(stderr, "invalid avconv packet stream signature\n");
@@ -324,7 +358,7 @@ int main(void) {
         free(payload);
     }
     if (!got_config || !stats.packets) {
-        fprintf(stderr, "avconv packet stream contained no configured video\n");
+        fprintf(stderr, "avconv packet stream contained no configured media\n");
         goto done;
     }
     for (;;) {
@@ -337,11 +371,13 @@ int main(void) {
         if (wait_for_source(&graph, &stats) < 0) goto done;
     }
     if (pump_to_end(&graph, &stats) < 0 || stats.frames == 0) goto done;
-    printf("{\"decoder_backend\":\"kyber-avconv-h264\",\"packets\":%llu,\"decoded_frames\":%llu,\"last_pts\":%llu,\"frame_checksum\":%llu}\n",
+    printf("{\"decoder_backend\":\"kyber-avconv-%s\",\"packets\":%llu,\"decoded_frames\":%llu,\"last_pts\":%llu,\"frame_checksum\":%llu,\"decoded_samples\":%llu}\n",
+           graph.opus ? "opus" : "h264",
            (unsigned long long)stats.packets,
            (unsigned long long)stats.frames,
            (unsigned long long)stats.last_pts,
-           (unsigned long long)stats.checksum);
+           (unsigned long long)stats.checksum,
+           (unsigned long long)stats.samples);
     result = 0;
 done:
     destroy_graph(&graph);

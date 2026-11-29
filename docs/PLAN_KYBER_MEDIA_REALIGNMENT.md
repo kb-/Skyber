@@ -1,6 +1,6 @@
 # Pivot plan — Realign Skyber media with Kyber's upstream pipeline
 
-**Status:** Architecture pivot approved for planning; not implemented. Prepared 2026-11-22 on Gate C-1 branch `feat/gate-c1-transport-spike` at `d649ce9`.
+**Status:** Migration underway. The FFmpeg → avconv → Kymux → KyCom → Kyber VLC chain is the selected architecture. The [migration inventory and runbook](research/KYBER_MEDIA_MIGRATION.md) tracks active validation and the removal of experimental A1/A2 components as each replacement passes.
 **Goal:** Build a two-way Internet calling application that uses Kyber's mature low-latency capture, encoding, media protocol, decoding, synchronization, and playback facilities wherever they are applicable. Skyber should implement peer discovery, identity, invitations, direct/relay connectivity, the Qt user experience, and only the smallest missing media adapters.
 **Scope:** Windows and Linux one-to-one camera/microphone calling; preserve independent screen-share support and the later floating-window UI. IPv6, contacts and broad hardware coverage retain their existing milestones.
 **Related:** [C-1 ADR](ADR/GATE_C_1_INTERNET_CALLING_MVP.md), [Kyber SDK audit](research/KYBER_SDK_AUDIT.md), [original product plan](PLAN_SKYBER.md), [A2 Windows capture](ADR/A2-1A_WINDOWS_CAPTURE.md), [A2 Ubuntu capture](ADR/A2-1B_UBUNTU_CAPTURE.md), [A2 playback](ADR/A2-1C_PLAYBACK.md).
@@ -11,7 +11,7 @@ The A1/A2 media path was deliberately a feasibility prototype. Skyber currently 
 
 This should **not become the default production media architecture by inertia**. Prefer upstream `kymedia`, `kyavservice`, `avconv` and/or `txproto` as supported by the pinned SDK, upstream Kymux media protocols, and Kyber's optimized VLC player/decoder integration. Reuse the proven existing components, not the entire remote-desktop/controller application. A custom adapter is acceptable only for a demonstrated missing capability (for example, webcam/microphone device selection, platform permission handling, or Qt surface integration); document the gap and seek a minimal upstream-compatible interface.
 
-Preserve existing working A1/A2 fixtures, synthetic codecs, metrics, Gate C-0, ICE/Quinn, signaling, room authentication and WebSocket relay proofs for regression while migration is underway. Do not remove tests, screenshare or Qt goals. Keep transport/signaling/identity development moving independently; **do not put a production media pipeline into C-1d until its upstream-first design is evidenced**.
+Migrate useful A1/A2 fixtures, metrics and regression assertions to the new pipeline before deleting their experimental implementations. Preserve Gate C-0, ICE/Quinn, signaling, room authentication and WebSocket relay proofs, plus independent screen sharing and the Qt goals. Begin Qt media integration after the new bidirectional pipeline is functional.
 
 ## 1. Upstream API and behavior audit — first deliverable
 
@@ -60,7 +60,7 @@ Pick defaults by **low perceived delay and continuity under realistic impairment
 
 ## 3. Upstream-first media proof before product integration
 
-Implement the smallest non-Qt, non-Internet proof that runs **one real media source through Kyber's own capture/codec path**, Kymux media transport and preferably Kyber's decoder/player. Preserve the current A2 software shim as comparison/control only. Compare CPU/GPU, latency, capture device behavior, resource lifetime, memory/queue depth, video quality, audio continuity and synchronization. Repeat on Windows and native Linux when a working device environment is available; Ubuntu VirtualBox C922 physical microphone failures remain an environment limitation, not a requirement to fix.
+Implement non-Qt, controlled trials through the selected capture, avconv, Kymux, KyCom and VLC path. Use the historical A2 evidence as the comparison baseline. Measure CPU/GPU, latency, capture device behavior, resource lifetime, memory and queue depth, video quality, audio continuity and synchronization. Repeat on Windows and native Linux when working devices are available. The Ubuntu VirtualBox microphone limitation is tracked separately.
 
 Test real microphone (not Kyber's default Windows system-audio loopback), webcam, independent screen share, and receiving audio so that capture of speaker output does not cause digital feedback. Keep device consent and source-specific mute/on/off behavior. Verify hardware acceleration by observing actual encoder/decoder usage and fallback, not just by requesting a codec name. Preserve audio/video stream independence.
 

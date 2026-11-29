@@ -8,7 +8,14 @@ screen tracks over one Kyber QUIC connection.
 See the [product plan](docs/PLAN_SKYBER.md), [SDK audit](docs/research/KYBER_SDK_AUDIT.md),
 and [Gate A1 results](docs/research/GATE_A1_RESULTS.md).
 
-## Run Gate A1
+## Upstream media trials
+
+The selected media chain uses FFmpeg capture, Kyber avconv, Kymux, KyCom,
+and Kyber VLC. The [media migration runbook](docs/research/KYBER_MEDIA_MIGRATION.md)
+contains the current Windows webcam and audio trials, Linux build steps,
+controlled LAN scenarios, and validation results.
+
+## Run the remaining Gate A1 regressions
 
 Open PowerShell at the repository root on Windows 11. The Ubuntu WSL2
 distribution needs Rust 1.96.0 with the `x86_64-pc-windows-gnu` target,

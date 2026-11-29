@@ -1,4 +1,4 @@
-"""Verify timestamped Full HD NUT input without opening a webcam."""
+"""Verify timestamped synthetic NUT input without opening media devices."""
 
 import argparse
 import json
@@ -80,20 +80,109 @@ def verify_overload(command: list[str], fixture: bytes, count: int) -> None:
         raise RuntimeError(f"unexpected overload counts: {counters.groups()}")
 
 
+def verify_audio(probe: Path, decoder: Path, ffmpeg: str) -> None:
+    command = [str(probe), "--emit", "--nut-audio", "1", "64000", "20"]
+    for silence, gap in ((False, False), (True, False), (False, True)):
+        filters = "arealtime"
+        if gap:
+            # Preserve the source gap on the sample timeline through the encoder.
+            filters = r"asetpts=PTS+gte(N\,19200)*0.25/TB,arealtime"
+        with subprocess.Popen([
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+            "-i", "sine=frequency=997:sample_rate=48000:samples_per_frame=960",
+            "-af", ("volume=0," if silence else "") + filters, "-frames:a", "50",
+            "-c:a", "pcm_f32le", "-f", "nut", "-flush_packets", "1", "pipe:1",
+        ], stdout=subprocess.PIPE) as producer:
+            with subprocess.Popen(command, stdin=producer.stdout, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as encoder:
+                if producer.stdout is None:
+                    raise RuntimeError("missing synthetic PCM pipe")
+                producer.stdout.close()
+                try:
+                    data, diagnostics = encoder.communicate(timeout=15)
+                finally:
+                    if encoder.poll() is None:
+                        encoder.kill()
+                    if producer.poll() is None and encoder.returncode:
+                        producer.kill()
+                if encoder.returncode or producer.wait(timeout=5):
+                    raise RuntimeError(diagnostics.decode(errors="replace"))
+        log = diagnostics.decode(errors="replace")
+        counters = re.search(r"SKYBER_AUDIO counts (.+)", log)
+        if not counters:
+            raise RuntimeError(log)
+        samples, silent_samples, gaps, count, peak_queue, max_gap = map(
+            int, counters[1].split()[:6])
+        if (samples != 48_000 or (silent_samples == samples) != silence or count != 51
+                or not 0 < peak_queue <= 4800 or gaps != int(gap)
+                or max_gap != (12_000 if gap else 0)):
+            raise RuntimeError(f"unexpected audio counts: {counters[1]}")
+        stream = io.BytesIO(data)
+        if stream.read(8) != b"SKYAVC01":
+            raise RuntimeError("missing Opus record stream signature")
+        kind, pts, config = record(stream)
+        if (kind, pts, config[:10]) != (1, 0, b"OpusHead\x01\x01"):
+            raise RuntimeError("invalid mono OpusHead")
+        pre_skip, = struct.unpack_from("<H", config, 10)
+        packet_pts = [record(stream)[1] for _ in range(count)]
+        # The last packet across the discontinuity starts with libopus lookahead
+        # from before the gap. The next coded packet reflects the full PTS jump.
+        expected = [index * 20_000 + 1 + (250_000 if gap and index > 20 else 0)
+                    for index in range(count)]
+        if packet_pts != expected or stream.read(1):
+            raise RuntimeError(f"Opus timestamps differ from capture timeline: {packet_pts}")
+        decoded = subprocess.run([str(decoder), "--opus"], input=data, capture_output=True, timeout=10)
+        if decoded.returncode:
+            raise RuntimeError(decoded.stderr.decode(errors="replace"))
+        summary = json.loads(decoded.stdout)
+        expected_samples = count * 960 - pre_skip
+        if summary["packets"] != count or summary["decoded_samples"] != expected_samples:
+            raise RuntimeError(f"unexpected decoded sample count: {summary}")
+        # The unpadded S16/float PCM duration excludes the decoded end padding,
+        # which is not carried in the Kymux packet header.
+        if not 0 <= expected_samples - samples < 960:
+            raise RuntimeError("unexpected Opus end padding")
+
+    # An oversized local PCM packet must fail explicitly. It must never take the
+    # video replacement path or consume more than the audio queue budget.
+    oversized = subprocess.check_output([
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+        "-i", "sine=sample_rate=48000:samples_per_frame=9600", "-frames:a", "1",
+        "-c:a", "pcm_f32le", "-f", "nut", "pipe:1",
+    ], timeout=10)
+    result = subprocess.run(command, input=oversized, capture_output=True, timeout=10)
+    if result.returncode != 2 or b"reading NUT input" not in result.stderr:
+        raise RuntimeError("probe accepted an oversized PCM packet or failed unexpectedly")
+    print("Opus NUT input passed tone, silence, gap, decoded samples and oversized PCM checks.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("probe", type=Path)
-    parser.add_argument("--ffmpeg", default="ffmpeg.exe")
-    parser.add_argument("--ffprobe", default="ffprobe.exe")
+    parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--ffprobe", default="ffprobe")
     parser.add_argument("--rootfs", type=Path, default=Path("build/kyber-rootfs"))
+    parser.add_argument("--opus-decoder", type=Path)
+    parser.add_argument("--audio-only", action="store_true")
     args = parser.parse_args()
     ffmpeg = shutil.which(args.ffmpeg)
     ffprobe = shutil.which(args.ffprobe)
-    if not ffmpeg or not ffprobe:
+    if not ffmpeg or (not ffprobe and not args.audio_only):
         raise RuntimeError("FFmpeg and FFprobe must be available")
     rootfs = args.rootfs.resolve(strict=True)
     os.environ["PATH"] = os.pathsep.join((str(rootfs / "bin"), str(rootfs / "lib"),
                                           os.environ["PATH"]))
+    if os.name != "nt":
+        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [str(rootfs / "lib"), str(rootfs / "lib/x86_64-linux-gnu"),
+             os.environ.get("LD_LIBRARY_PATH", "")]
+        ).rstrip(os.pathsep)
+    if args.opus_decoder:
+        verify_audio(args.probe.resolve(strict=True), args.opus_decoder.resolve(strict=True), ffmpeg)
+    if args.audio_only:
+        if not args.opus_decoder:
+            parser.error("--audio-only requires --opus-decoder")
+        return
     command = [str(args.probe.resolve(strict=True)), "--nut-hd", "--emit"]
     verify_paused_source(command, ffmpeg)
     with tempfile.TemporaryDirectory(prefix="skyber-nut-") as temporary:

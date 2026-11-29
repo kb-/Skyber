@@ -38,7 +38,7 @@ For the [Kyber media reference proof](KYBER_MEDIA_UPSTREAM_COMPARISON.md), use t
 
 On 2026-11-29, a separate DirectShow test copied ten seconds of Full HD MJPEG to a null sink after stopping a stale FFmpeg capture process. The CMD binary pipe test then sent **450 YUV420P frames** through NUT to FFplay. All 450 reached FFplay's video filter, with no NUT errors, and the user reported no perceptible lag. The nominal media timeline was 30 fps. FFmpeg reported **25 fps in wall-clock time** (0.83× real time) and **0.001193%** NUT overhead. YUV420P at 1920 × 1080 carries 3,110,400 bytes per frame, or 93.3 MB/s at 30 fps.
 
-The Skyber harness now accepts `--camera-source ffmpeg` on the existing upstream camera proof. FFmpeg captures DirectShow MJPEG and passes timestamped YUV420P over a native Windows pipe. The avconv probe validates the NUT stream, uses a single pending raw frame and drains H.264 independently of camera reads. It counts any replaced raw frame. The live publisher sends immediately in encoded order through authenticated localhost Kymux. KyCom feeds the existing VLC player. The microphone track uses synthetic audio in this trial.
+The upstream camera proof uses FFmpeg to capture DirectShow MJPEG and pass timestamped YUV420P over a native Windows pipe. The avconv probe validates the NUT stream, uses a single pending raw frame and drains H.264 independently of camera reads. It counts any replaced raw frame. The live publisher sends immediately in encoded order through authenticated localhost Kymux. KyCom feeds the existing VLC player. The microphone track uses synthetic audio in this trial. See the [media migration](KYBER_MEDIA_MIGRATION.md) for the independent upstream audio trial.
 
 Use the existing pinned Windows rootfs and staged A1 codec library. From the C-1 checkout, run the VLC peer build in WSL:
 
@@ -51,10 +51,10 @@ Then run these commands in the interactive Windows session:
 ```powershell
 .\scripts\build-kyber-avconv-frame-probe.ps1
 py -3 scripts/test-a1-nut-source.py target/a2-2/win/skyber-avconv-frame-probe.exe
-py -3 scripts/test-a1.py target/a2-2/win/skyber-a1-vlc-peer.exe --upstream-avconv-camera --upstream-vlc-presentation --camera-source ffmpeg --camera-duration 15
+py -3 scripts/test-a1.py target/a2-2/win/skyber-a1-vlc-peer.exe --upstream-avconv-camera --upstream-vlc-presentation --camera-duration 15
 ```
 
-Set `--camera-duration 300` for the five-minute trial. The harness resolves FFmpeg from `PATH` and uses the C922 by default. Use `--ffmpeg` and `--camera-device` to select a different executable or DirectShow camera. Existing invocations without `--camera-source` still use the Media Foundation comparison path.
+Set `--camera-duration 300` for the five-minute trial. The harness resolves FFmpeg from `PATH` and uses the C922 by default. Use `--ffmpeg` and `--camera-device` to select a different executable or DirectShow camera.
 
 The output directory contains `camera-summary.json`, `resource-samples.json` and separate process logs. The summary matches frames by media PTS and uses Windows performance-counter timestamps for stage timing. Ingress starts after FFmpeg capture, MJPEG decode, conversion and the NUT pipe. Display marks VLC's reported display callback. The timing excludes time inside the camera and the monitor, and the GPU figures show the busiest reported engine per process at each sample. A zero sample count means Windows reported no applicable GPU samples. The five-minute target is at least 29.5 displayed fps after startup, p95 display gaps at most 50 ms and no gaps larger than 100 ms.
 

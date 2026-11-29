@@ -1,10 +1,12 @@
 """Run the opt-in Gate A1 proof on a Windows host with a staged codec DLL."""
 
 import argparse
+from bisect import bisect_left
 from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
+from itertools import accumulate
 import json
 import math
 import os
@@ -12,6 +14,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -258,7 +261,7 @@ def hd_child_pids(log: Path) -> dict[str, int]:
 
 def monitor_processes(
     processes: dict[str, subprocess.Popen[bytes]], timeout: float, interval: float = 0.5,
-    hd_log: Path | None = None,
+    capture_logs: dict[str, Path] | None = None,
     gpu_counter: GpuEngineCounter | None = None,
     gpu_samples: dict[str, list[float]] | None = None,
 ) -> dict[str, list[dict[str, int]]]:
@@ -272,8 +275,9 @@ def monitor_processes(
     while any(peer.poll() is None for peer in processes.values()):
         elapsed_us = (time.monotonic_ns() - origin) // 1000
         if elapsed_us / 1_000_000 >= next_sample:
-            if hd_log is not None and len(child_pids) < 2:
-                child_pids.update(hd_child_pids(hd_log))
+            for role, log in (capture_logs or {}).items():
+                child_pids.update({f"{role}-{name}" if role else name: pid
+                                   for name, pid in hd_child_pids(log).items()})
             pids = {role: peer.pid for role, peer in processes.items() if peer.poll() is None}
             pids.update(child_pids)
             if gpu_counter is not None and gpu_samples is not None:
@@ -623,6 +627,24 @@ def summarize_hd_camera(output: Path) -> None:
           f"Camera metrics: {output / 'camera-summary.json'}", flush=True)
 
 
+def vlc_environment(prefix: Path) -> dict[str, str]:
+    rootfs = prefix.resolve(strict=True)
+    libraries = [rootfs / "lib", rootfs / "lib/x86_64-linux-gnu", rootfs / "lib64"]
+    environment = os.environ.copy()
+    environment["PATH"] = os.pathsep.join(
+        [str(rootfs / "bin"), str(libraries[0]), environment["PATH"]]
+    )
+    plugin_paths = [path / "vlc/plugins" for path in libraries]
+    plugins = next((path for path in plugin_paths if path.is_dir()), None)
+    require(plugins is not None, "pinned VLC plugin directory is missing")
+    environment["VLC_PLUGIN_PATH"] = str(plugins)
+    if sys.platform == "linux":
+        environment["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [*(str(path) for path in libraries), environment.get("LD_LIBRARY_PATH", "")]
+        ).rstrip(os.pathsep)
+    return environment
+
+
 def run_case(
     peer_exe: Path,
     output: Path,
@@ -638,8 +660,9 @@ def run_case(
     sustained: bool = False,
     upstream_avconv_frames: int | None = None,
     upstream_vlc_video: bool = False,
-    upstream_avconv_camera: bool = False,
     upstream_ffmpeg: dict[str, str] | None = None,
+    upstream_audio: dict[str, dict] | None = None,
+    kyber_rootfs: Path | None = None,
 ) -> None:
     output.mkdir()
     with tempfile.TemporaryDirectory(prefix="skyber-a1-") as tmp, ExitStack() as cleanup:
@@ -669,9 +692,10 @@ def run_case(
         job = None
         gpu_counter = None
         gpu_samples: dict[str, list[float]] = {}
-        if upstream_ffmpeg is not None:
+        if sys.platform == "win32" and (upstream_ffmpeg is not None or upstream_audio is not None):
             job = WindowsPeerJob()
             cleanup.callback(job.close)
+        if upstream_ffmpeg is not None:
             try:
                 gpu_counter = GpuEngineCounter()
             except OSError:
@@ -709,8 +733,8 @@ def run_case(
                 config["capture"] = capture
             if upstream_avconv_frames is not None and role == "listener":
                 config["upstream_avconv_frames"] = upstream_avconv_frames
-            if upstream_avconv_camera and role == "listener":
-                config["upstream_avconv_camera"] = True
+            if upstream_audio is not None:
+                config["upstream_audio"] = upstream_audio[role]
             if upstream_avconv_frames is not None and role == "initiator" and not playback:
                 config["upstream_avconv_decode"] = True
             if upstream_vlc_video and role == "initiator":
@@ -726,14 +750,11 @@ def run_case(
             stdout = cleanup.enter_context((output / f"{role}.stdout").open("wb"))
             stderr = cleanup.enter_context((output / f"{role}.stderr").open("wb"))
             environment = None
-            if upstream_vlc_video:
-                rootfs = Path("build/kyber-rootfs").resolve(strict=True)
-                environment = os.environ.copy()
-                environment["PATH"] = os.pathsep.join(
-                    [str(rootfs / "bin"), str(rootfs / "lib"), environment.get("PATH", "")]
-                )
-                environment["VLC_PLUGIN_PATH"] = str(rootfs / "lib/vlc/plugins")
-                environment["KYBER_VLC_VERBOSE"] = "1"
+            if upstream_vlc_video or upstream_audio is not None:
+                environment = vlc_environment(kyber_rootfs or Path("build/kyber-rootfs"))
+                if upstream_vlc_video:
+                    environment["KYBER_VLC_VERBOSE"] = "1"
+            process_group = sys.platform == "linux" and upstream_audio is not None
             peer = subprocess.Popen(
                 [str(peer_exe), *(["--capture"] if live else []),
                  *(["--playback"] if play else []), str(work)],
@@ -741,9 +762,12 @@ def run_case(
                 stderr=stderr,
                 env=environment,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                start_new_session=process_group,
             )
             peers[role] = peer
             cleanup.callback(stop_process, peer)
+            if process_group:
+                cleanup.callback(stop_media_process_group, peer.pid)
             if job is not None:
                 job.assign(peer.pid)
             if role == "listener":
@@ -756,15 +780,21 @@ def run_case(
             duration / 1000 + 85
             if capture is not None
             else duration / 1000 + 35
-            if upstream_ffmpeg is not None
+            if upstream_ffmpeg is not None or upstream_audio is not None
             else 35
             if playback or upstream_vlc_video
             else 20
         )
         try:
+            capture_logs = None
+            if upstream_ffmpeg is not None:
+                capture_logs = {"": output / "listener.stderr"}
+            elif upstream_audio is not None:
+                capture_logs = {role: output / f"{role}.stderr" for role in ROLES
+                                if upstream_audio[role]["capture"] is not None}
             resources = monitor_processes(
                 peers, timeout_seconds,
-                hd_log=output / "listener.stderr" if upstream_ffmpeg is not None else None,
+                capture_logs=capture_logs,
                 gpu_counter=gpu_counter,
                 gpu_samples=gpu_samples,
             )
@@ -774,6 +804,12 @@ def run_case(
                     source_log = listener / name
                     if source_log.is_file():
                         shutil.copyfile(source_log, output / name)
+            if upstream_audio is not None:
+                for role in ROLES:
+                    for name in ("ffmpeg-audio.stderr", "avconv-audio.stderr"):
+                        source_log = directory / role / name
+                        if source_log.is_file():
+                            shutil.copyfile(source_log, output / f"{role}.{name}")
         (output / "resource-samples.json").write_text(json.dumps({
             "clock_domain": "test_runner_monotonic_us_since_launch",
             "processes": resources,
@@ -820,7 +856,7 @@ def run_case(
         if failure is None and capture is None:
             for role in ROLES:
                 verify_transport(read_result(output, role))
-        if not upstream_vlc_video:
+        if failure is None and not upstream_vlc_video and upstream_audio is None:
             verify_media(output, profile, direction, screen_stop is not None,
                          lan=sys.platform != "win32")
         if failure is None and playback:
@@ -885,8 +921,150 @@ def stop_process(peer: subprocess.Popen[bytes]) -> None:
         peer.wait(timeout=5)
 
 
+def stop_media_process_group(group: int) -> None:
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def summarize_audio(output: Path, captures: dict[str, dict], duration: int,
+                    source: str) -> None:
+    results = {role: read_result(output, role)["tracks"] for role in ROLES}
+    resources = json.loads((output / "resource-samples.json").read_text(encoding="utf-8"))
+    summaries = {}
+    for role, config in captures.items():
+        if config["capture"] is None:
+            continue
+        remote = next(peer for peer in ROLES if peer != role)
+        sent = next(row for row in results[role] if row["sent_packets"])
+        received = next(row for row in results[remote] if row.get("upstream_audio_metrics"))
+        log = (output / f"{role}.avconv-audio.stderr").read_text(encoding="utf-8")
+        counters = re.findall(r"^SKYBER_AUDIO counts (.+)$", log, re.MULTILINE)
+        require(len(counters) == 1, "missing audio capture counters")
+        samples, near_silent, gaps, encoded, queue_peak, max_gap = map(int, counters[0].split()[:6])
+        rms, peak = map(float, counters[0].split()[6:])
+        ingress = [(int(pts), int(tick), int(count)) for pts, tick, count in
+                   re.findall(r"^SKYBER_AUDIO ingress (\d+) (\d+) (\d+)$", log, re.MULTILINE)]
+        coded = [(int(pts), int(tick), int(count)) for pts, tick, count in
+                 re.findall(r"^SKYBER_AUDIO encoded (\d+) (\d+) (\d+)$", log, re.MULTILINE)]
+        require(samples == sum(row[2] for row in ingress) and 0 < queue_peak <= 4800,
+                "capture sample count or PCM queue limit mismatch")
+        require(encoded == sent["sent_packets"] == received["received_packets"] == len(coded),
+                "reliable Opus packet counts do not reconcile")
+        require([x[0] for x in coded] == [row["packet_id_us"] for row in received["timings"]],
+                "received Opus timestamps differ from the encoder timeline")
+        metrics = received["upstream_audio_metrics"]
+        require(metrics["playback_started"] and metrics["stopped"] and not metrics["missing_samples"],
+                "VLC playback lifecycle or audio transport check failed")
+        frequency = ctypes.c_int64(1_000_000)
+        if sys.platform == "win32":
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            require(bool(kernel.QueryPerformanceFrequency(ctypes.byref(frequency))),
+                    "Windows performance clock frequency is unavailable")
+        elapsed_ms = lambda ticks: ticks * 1000 / frequency.value
+        kycom_by_pts = {int(pts): int(tick) for pts, tick in re.findall(
+            r"^SKYBER_AUDIO kycom (\d+) (\d+)$", read_stderr(output, remote), re.MULTILINE)}
+        # Source packet boundaries can differ from the Opus block boundaries.
+        # Count samples in the FIFO to find the chunk that completed each block.
+        sample_ends = list(accumulate(count for _, _, count in ingress))
+        frame_samples = config.get("profile", {}).get("frame_ms", 20) * 48
+        expected_blocks = (samples + frame_samples - 1) // frame_samples
+        require(expected_blocks <= len(coded) <= expected_blocks + 1,
+                "unexpected number of Opus codec or flush packets")
+        block_ready = {
+            pts: ingress[bisect_left(sample_ends, min(samples, (index + 1) * frame_samples))][1]
+            for index, (pts, _, _) in enumerate(coded[:expected_blocks])
+        }
+        silent = peak <= 0.001
+        coverage = samples / (duration * 48_000)
+        summaries[role] = {
+            "pcm_samples": samples,
+            "coverage": coverage,
+            "near_silent_samples": near_silent,
+            "silent": silent,
+            "signal_rms": rms,
+            "signal_peak": peak,
+            "source_pts_discontinuities": gaps,
+            "max_source_pts_gap_samples": max_gap,
+            "source_arrival_gap_ms": distribution([
+                elapsed_ms(right[1] - left[1]) for left, right in zip(ingress, ingress[1:])
+            ]),
+            "peak_queue_samples": queue_peak,
+            "encoded_packets": encoded,
+            "encoded_packet_duration_samples_including_encoder_delay": sum(row[2] for row in coded),
+            "received_packets": received["received_packets"],
+            "pcm_block_ready_to_encoder_ms": distribution([
+                elapsed_ms(tick - block_ready[pts]) for pts, tick, _ in coded
+                if pts in block_ready and tick >= block_ready[pts]
+            ]),
+            "pcm_block_ready_to_kycom_ms": distribution([
+                elapsed_ms(tick - block_ready[pts]) for pts, tick in kycom_by_pts.items()
+                if pts in block_ready and tick >= block_ready[pts]
+            ]),
+            "vlc_audio": metrics,
+            "vlc_decoded_samples": None,
+            "output_underruns": None,
+        }
+    (output / "audio-summary.json").write_text(json.dumps({
+        "senders": summaries,
+        "resources": {name: {"sampled_cpu_ms": rows[-1]["process_cpu_us"] / 1000,
+                             "peak_working_set_bytes": max(row["peak_resident_bytes"] for row in rows)}
+                      for name, rows in resources["processes"].items() if rows},
+    }, indent=2) + "\n", encoding="utf-8")
+    for role, summary in summaries.items():
+        require(summary["silent"] == (source == "silence"),
+                f"{role} source samples were unexpectedly {'silent' if summary['silent'] else 'audible'}")
+        require(summary["coverage"] >= 0.995, f"{role} capture coverage fell below 99.5%")
+        require(summary["max_source_pts_gap_samples"] <= 9600
+                and summary["source_arrival_gap_ms"].get("max", 0) <= 200,
+                f"{role} source discontinuity exceeded 200 ms")
+        if source != "microphone":
+            require(summary["pcm_samples"] == duration * 48_000
+                    and summary["source_pts_discontinuities"] == 0,
+                    f"{role} synthetic PCM continuity mismatch")
+    print(f"Audio metrics: {output / 'audio-summary.json'}", flush=True)
+
+
+def ffmpeg_executable(path: Path | None) -> Path:
+    executable = path or shutil.which("ffmpeg")
+    require(executable is not None, "FFmpeg is missing from PATH and --ffmpeg was omitted")
+    executable = Path(executable).resolve(strict=True)
+    require(executable.is_file(), "FFmpeg path is not an executable file")
+    return executable
+
+
+def verify_microphone_name(executable: Path, name: str) -> None:
+    if sys.platform == "win32":
+        devices = subprocess.run([
+            str(executable), "-hide_banner", "-f", "dshow", "-list_devices", "true",
+            "-i", "dummy",
+        ], capture_output=True, timeout=5)
+        listing = devices.stderr.decode("utf-8", errors="replace")
+        identities = []
+        current_audio = False
+        for line in listing.splitlines():
+            match = re.search(r'\]\s+"(.+)" \((audio|video|none)\)$', line)
+            if match:
+                current_audio = match[2] == "audio"
+                if current_audio:
+                    identities.append(match[1])
+            elif current_audio:
+                alternate = re.search(r'Alternative name "(.+)"$', line)
+                if alternate:
+                    identities.append(alternate[1])
+                    current_audio = False
+        require(identities.count(name) == 1,
+                "select a unique DirectShow audio device name or its alternative identifier")
+    else:
+        listed = subprocess.check_output(["pactl", "--format=json", "list", "sources"], timeout=5)
+        devices = json.loads(listed)
+        require(sum(row.get("name") == name and name.startswith("alsa_input.")
+                    and not name.endswith(".monitor") for row in devices) == 1,
+                "select a named hardware microphone from pactl list sources")
+
+
 def main() -> None:
-    require(sys.platform == "win32", "Gate A1 peer tests run on the Windows host")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("peer", type=Path)
     parser.add_argument("--output", type=Path, default=Path("target/a1/runs"))
@@ -897,11 +1075,17 @@ def main() -> None:
                         help="present synthetic Kymux video in Kyber's pinned VLC player")
     parser.add_argument("--upstream-avconv-camera", action="store_true",
                         help="capture a Windows webcam through Kyber avconv, Kymux and VLC")
-    parser.add_argument("--camera-source", choices=("media-foundation", "ffmpeg"),
-                        help="capture backend for --upstream-avconv-camera (default: media-foundation)")
     parser.add_argument("--camera-device", help="DirectShow device name (default: c922 Pro Stream Webcam)")
-    parser.add_argument("--ffmpeg", type=Path, help="FFmpeg executable (default: ffmpeg.exe on PATH)")
+    parser.add_argument("--ffmpeg", type=Path, help="FFmpeg executable (defaults to the FFmpeg on PATH)")
     parser.add_argument("--camera-duration", type=int, help="capture duration in seconds")
+    parser.add_argument("--audio-source", choices=("tone", "silence", "microphone"))
+    parser.add_argument("--microphone", help="exact DirectShow or PulseAudio physical microphone name")
+    parser.add_argument("--audio-duration", type=int, default=5, help="capture duration in seconds")
+    parser.add_argument("--audio-direction", choices=("listener", "initiator", "both"), default="listener")
+    parser.add_argument("--opus-channels", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--opus-bitrate", type=int, default=64000)
+    parser.add_argument("--opus-frame-ms", type=int, choices=(10, 20, 40), default=20)
+    parser.add_argument("--kyber-rootfs", type=Path, help="pinned SDK VLC install prefix")
     parser.add_argument("--playback", action="store_true",
                         help="show the received test video using the existing A1 presentation helper")
     args = parser.parse_args()
@@ -910,46 +1094,52 @@ def main() -> None:
     output = args.output / stamp
     output.mkdir(parents=True)
     print(f"Gate A1 results directory {output}", flush=True)
-    ffmpeg_source = args.camera_source == "ffmpeg"
-    require(args.upstream_avconv_camera or (args.camera_source is None
-            and args.camera_device is None and args.ffmpeg is None and args.camera_duration is None),
+    require(args.upstream_avconv_camera or (args.camera_device is None and args.camera_duration is None),
             "camera options require --upstream-avconv-camera")
-    require(ffmpeg_source or (args.camera_device is None and args.ffmpeg is None),
-            "--camera-device and --ffmpeg require --camera-source ffmpeg")
+    require(args.microphone is None or args.audio_source == "microphone",
+            "--microphone requires --audio-source microphone")
+    if args.audio_source:
+        require(not (args.upstream_avconv_camera or args.upstream_avconv_frames is not None
+                     or args.upstream_vlc_presentation or args.playback or args.audio_only),
+                "upstream audio is an audio-only test")
+        require(sys.platform in ("win32", "linux"), "upstream audio requires Windows or Linux")
+        require(1 <= args.audio_duration <= 300, "invalid audio duration")
+        require(16_000 <= args.opus_bitrate <= 128_000, "unsupported Opus bitrate")
+        require(args.audio_source != "microphone"
+                or (args.microphone and args.audio_direction != "both"),
+                "use a named physical microphone with one sending role on localhost")
+        capture = {"microphone": args.microphone} if args.microphone else args.audio_source
+        executable = ffmpeg_executable(args.ffmpeg)
+        if args.microphone:
+            verify_microphone_name(executable, args.microphone)
+        captures = {
+            role: {
+                "capture": capture if args.audio_direction in (role, "both") else None,
+                "ffmpeg": str(executable),
+                "profile": {"channels": args.opus_channels, "bitrate": args.opus_bitrate,
+                            "frame_ms": args.opus_frame_ms},
+            } for role in ROLES
+        }
+        case = output / "upstream-audio"
+        run_case(peer_exe, case, available_port(), direction=args.audio_direction,
+                 duration=args.audio_duration * 1000, upstream_audio=captures,
+                 kyber_rootfs=args.kyber_rootfs)
+        summarize_audio(case, captures, args.audio_duration, args.audio_source)
+        return
+    require(sys.platform == "win32", "Gate A1 video peer tests run on the Windows host")
     if args.upstream_avconv_camera:
         require(args.upstream_vlc_presentation and args.upstream_avconv_frames is None
                 and not args.playback, "camera proof requires upstream VLC and live camera input")
         require(sys.platform == "win32", "upstream camera proof requires Windows")
-        duration = args.camera_duration
-        if duration is None:
-            duration = 15 if ffmpeg_source else 10
-        require(1 <= duration <= (300 if ffmpeg_source else 15), "invalid camera duration")
+        duration = args.camera_duration if args.camera_duration is not None else 15
+        require(1 <= duration <= 300, "invalid camera duration")
         case = output / "upstream-avconv-camera"
-        if ffmpeg_source:
-            executable = args.ffmpeg or shutil.which("ffmpeg.exe")
-            require(executable is not None, "FFmpeg is missing from PATH and --ffmpeg was omitted")
-            executable = Path(executable).resolve(strict=True)
-            require(executable.is_file(), "FFmpeg path is not an executable file")
-            run_case(peer_exe, case, available_port(), "av", "listener", duration=duration * 1000,
-                     upstream_vlc_video=True, upstream_ffmpeg={
-                         "executable": str(executable),
-                         "device": args.camera_device or "c922 Pro Stream Webcam",
-                     })
-            summarize_hd_camera(case)
-            return
         run_case(peer_exe, case, available_port(), "av", "listener", duration=duration * 1000,
-                 upstream_vlc_video=True, upstream_avconv_camera=True)
-        sender = read_result(case, "listener")
-        receiver = read_result(case, "initiator")
-        camera_sent = next(row for row in sender["tracks"] if row["track"] == "camera")
-        camera_player = next(row for row in receiver["tracks"] if row["track"] == "camera")
-        metrics = camera_player.get("upstream_vlc_metrics", {})
-        require(camera_sent["sent_packets"] > 0,
-                "webcam capture produced no Kyber avconv packets")
-        require(metrics.get("decoded", 0) > 0 and metrics.get("displayed", 0) > 0,
-                "Kyber VLC did not decode and display webcam frames")
-        print(f"Kyber VLC displayed {metrics['displayed']} of {camera_sent['sent_packets']} webcam frames",
-              flush=True)
+                 upstream_vlc_video=True, upstream_ffmpeg={
+                     "executable": str(ffmpeg_executable(args.ffmpeg)),
+                     "device": args.camera_device or "c922 Pro Stream Webcam",
+                 }, kyber_rootfs=args.kyber_rootfs)
+        summarize_hd_camera(case)
     elif args.upstream_vlc_presentation:
         require(args.upstream_avconv_frames is not None,
                 "--upstream-vlc-presentation requires --upstream-avconv-frames")

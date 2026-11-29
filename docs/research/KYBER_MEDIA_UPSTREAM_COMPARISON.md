@@ -1,6 +1,6 @@
 # Kyber media upstream comparison
 
-**Status:** Pinned-source API audit complete for the capture, transport, playback and client/controller surfaces reviewed below. Runtime upstream capture, encode, transport, decode, presentation, synchronization and performance proofs remain open.
+**Status:** Historical investigation and reference runs. The [migration inventory and runbook](KYBER_MEDIA_MIGRATION.md) tracks the selected media pipeline, current commands and remaining validation.
 **Reviewed:** 2026-11-22
 **SDK:** Kyber 0.29.0, SDK tag commit `ebca32a08f6488ea23750943ded52119efd584d6`.
 **Relevant component pins:** kymux `af10dbb3ea016135c0ec8e01143179ad4bda005b`, kymedia `b0efdfa251a19274ff1d9bf6324deb6bee10c026`, kyctl `92c632f9e889917a34aaa7697fb88b4991054b1c`, avconv `5ca80cca50573f212f2b20007b2642d4a7588a43`, VLC `d66cdddbfee408538a45e3e60d4f3b82a2f60b17`, vlc-rs `7cbfc51313b4bb3ab07be51505b7054e4e2c366b`, txproto `7f84b9e76bab936f57f1c184e65fb2118a020f06`.

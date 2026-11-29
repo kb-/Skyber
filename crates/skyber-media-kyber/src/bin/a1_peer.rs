@@ -13,6 +13,8 @@ use skyber_media_kyber::{
     native::{CaptureFrame, Decoder, Encoder, MAX_CONFIG, MAX_PACKET},
     transport::{self, Inbound, LanAddress, Outbound, Role},
 };
+#[path = "a1_peer/upstream_audio.rs"]
+mod upstream_audio;
 #[cfg(all(feature = "upstream-vlc-player", windows))]
 #[path = "a1_peer/upstream_vlc.rs"]
 mod upstream_vlc;
@@ -92,9 +94,8 @@ struct Settings {
     upstream_avconv_frames: Option<usize>,
     #[serde(default)]
     upstream_avconv_decode: bool,
-    #[serde(default)]
-    upstream_avconv_camera: bool,
     upstream_ffmpeg: Option<FfmpegCamera>,
+    upstream_audio: Option<upstream_audio::AudioRun>,
     #[serde(default)]
     upstream_hd_trial: bool,
     #[serde(default)]
@@ -136,7 +137,6 @@ struct FfmpegCamera {
 #[derive(Clone)]
 enum AvconvSource {
     Synthetic(usize),
-    MediaFoundation(u32),
     Ffmpeg(FfmpegCamera),
 }
 
@@ -153,9 +153,6 @@ impl Settings {
         if track == Track::Camera {
             if let Some(config) = &self.upstream_ffmpeg {
                 return Input::UpstreamAvconv(AvconvSource::Ffmpeg(config.clone()));
-            }
-            if self.upstream_avconv_camera {
-                return Input::UpstreamAvconv(AvconvSource::MediaFoundation(0));
             }
             if let Some(frames) = self.upstream_avconv_frames {
                 return Input::UpstreamAvconv(AvconvSource::Synthetic(frames));
@@ -176,7 +173,7 @@ impl Settings {
             .context("invalid A1 run configuration")?;
         let max_duration_ms = if config.sustained {
             SUSTAINED_DURATION_MS
-        } else if config.upstream_hd_trial {
+        } else if config.upstream_hd_trial || config.upstream_audio.is_some() {
             300_000
         } else {
             15_000
@@ -221,7 +218,6 @@ impl Settings {
                     && !config.sustained
                     && config.capture.is_none()
                     && config.upstream_avconv_frames.is_none()
-                    && !config.upstream_avconv_camera
                     && !config.upstream_avconv_decode
                     && (config.upstream_ffmpeg.is_some() != config.upstream_vlc_video)),
             "1080p proof requires a Windows FFmpeg sender or VLC receiver"
@@ -238,14 +234,17 @@ impl Settings {
             );
             camera.diagnostics = directory.to_path_buf();
         }
-        ensure!(
-            !config.upstream_avconv_camera
-                || (cfg!(windows)
-                    && !matches!(config.profile, Profile::Audio)
-                    && config.direction.sends(config.role)
-                    && config.capture.is_none()),
-            "upstream avconv camera input requires a Windows video sender without other live capture"
-        );
+        if let Some(audio) = &mut config.upstream_audio {
+            ensure!(
+                cfg!(feature = "upstream-vlc-player")
+                    && matches!(config.profile, Profile::Audio)
+                    && !config.sustained
+                    && config.capture.is_none()
+                    && config.audio_output.is_none(),
+                "upstream audio requires the VLC build and an audio-only trial"
+            );
+            audio.configure(directory, config.direction.sends(config.role))?;
+        }
         ensure!(
             !config.upstream_avconv_decode
                 || (cfg!(windows)
@@ -1000,10 +999,6 @@ async fn publish_upstream_avconv(
                 .stdin(Stdio::null());
             Some(*frames)
         }
-        AvconvSource::MediaFoundation(_) => {
-            avconv.stdin(Stdio::piped());
-            None
-        }
         AvconvSource::Ffmpeg(_) => {
             avconv.arg("--nut-hd");
             None
@@ -1080,26 +1075,6 @@ async fn publish_upstream_avconv(
         eprintln!("SKYBER_HD child avconv {pid}");
     }
     let mut stdout = child.stdout.take().context("missing avconv output pipe")?;
-    let mut mf_stdout = None;
-    let mut mf_stdin = None;
-    if let AvconvSource::MediaFoundation(index) = source {
-        let caster = std::env::current_exe()?.with_file_name("skyber-windows-capture.exe");
-        let mut helper = Command::new(caster)
-            .args([
-                "--stream",
-                "camera",
-                &index.to_string(),
-                &duration_ms.to_string(),
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .context("start Windows camera capture helper")?;
-        mf_stdout = helper.stdout.take();
-        mf_stdin = child.stdin.take();
-        capture = Some(helper);
-    }
 
     let send = async {
         let mut magic = [0; 8];
@@ -1195,17 +1170,8 @@ async fn publish_upstream_avconv(
         );
         Ok::<_, anyhow::Error>((timings, sent_packets))
     };
-    let feed = async {
-        if let (Some(mut read), Some(mut write)) = (mf_stdout, mf_stdin) {
-            tokio::io::copy(&mut read, &mut write)
-                .await
-                .context("forward Media Foundation input")?;
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    let result = tokio::try_join!(send, feed);
-    let (timings, sent_packets) = match result {
-        Ok((result, ())) => result,
+    let (timings, sent_packets) = match send.await {
+        Ok(result) => result,
         Err(error) => {
             if let Some(capture) = &mut capture {
                 let _ = capture.kill().await;
@@ -1281,6 +1247,9 @@ struct Observed {
     decoded_frame_checksum: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     upstream_vlc_metrics: Option<UpstreamVlcMetrics>,
+    #[cfg(feature = "upstream-vlc-player")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_audio_metrics: Option<upstream_audio::PlaybackMetrics>,
     sent_packets: u32,
     received_packets: usize,
     decoded_frames: u32,
@@ -1653,6 +1622,7 @@ struct SubscribeOptions {
     remote_screen_ready: Option<watch::Sender<bool>>,
     upstream_avconv_decode: bool,
     upstream_vlc_video: bool,
+    #[cfg(all(feature = "upstream-vlc-player", windows))]
     duration_ms: u64,
 }
 
@@ -1666,6 +1636,7 @@ async fn subscribe((track, endpoint): Inbound, options: SubscribeOptions) -> Res
         remote_screen_ready,
         upstream_avconv_decode,
         upstream_vlc_video,
+        #[cfg(all(feature = "upstream-vlc-player", windows))]
         duration_ms,
     } = options;
     #[cfg(all(feature = "upstream-vlc-player", windows))]
@@ -1884,12 +1855,15 @@ async fn run(
         .await
         .context("Kyber track registration timed out")??;
 
-        let drain_timeout =
-            if playback || upstream_vlc_video || config.playback_drain_timeout_ms > 0 {
-                Duration::from_millis(config.playback_drain_timeout_ms).max(PLAYBACK_DRAIN_TIMEOUT)
-            } else {
-                SETUP_TIMEOUT
-            };
+        let drain_timeout = if playback
+            || upstream_vlc_video
+            || config.upstream_audio.is_some()
+            || config.playback_drain_timeout_ms > 0
+        {
+            Duration::from_millis(config.playback_drain_timeout_ms).max(PLAYBACK_DRAIN_TIMEOUT)
+        } else {
+            SETUP_TIMEOUT
+        };
         let duration =
             Duration::from_millis(config.duration_ms + config.capture_wait_ms) + drain_timeout;
         let origin = Instant::now();
@@ -1914,9 +1888,15 @@ async fn run(
                 };
                 let track = endpoint.0;
                 let input = config.input(track);
+                let upstream_audio = config.upstream_audio.clone();
                 let ready = screen_ready.clone();
                 let remote_ready = remote_screen_ready.as_ref().map(watch::Sender::subscribe);
                 tasks.spawn(async move {
+                    if let Some(audio) = upstream_audio {
+                        return upstream_audio::publish(endpoint, audio, duration_ms, origin)
+                            .await
+                            .context("publishing upstream microphone");
+                    }
                     publish(
                         endpoint,
                         source,
@@ -1944,7 +1924,15 @@ async fn run(
                 };
                 let upstream_avconv_decode =
                     config.upstream_avconv_decode && track == Track::Camera;
+                #[cfg(feature = "upstream-vlc-player")]
+                let upstream_audio = config.upstream_audio.clone();
                 tasks.spawn(async move {
+                    #[cfg(feature = "upstream-vlc-player")]
+                    if let Some(audio) = upstream_audio {
+                        return upstream_audio::play(endpoint, audio, origin)
+                            .await
+                            .context("receiving upstream microphone");
+                    }
                     subscribe(
                         endpoint,
                         SubscribeOptions {
@@ -1956,6 +1944,7 @@ async fn run(
                             remote_screen_ready: remote_ready,
                             upstream_avconv_decode,
                             upstream_vlc_video: upstream_vlc_video && track == Track::Camera,
+                            #[cfg(all(feature = "upstream-vlc-player", windows))]
                             duration_ms: config.duration_ms
                                 + if config.upstream_hd_trial { 5_000 } else { 0 },
                         },
