@@ -3,36 +3,47 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-work=$(realpath -m "${1:?usage: bash scripts/build-kyber-media-linux.sh BUILD_DIRECTORY [PEER_OUTPUT]}")
+work=$(realpath -m "${1:?usage: bash scripts/build-kyber-media-linux.sh BUILD_DIRECTORY [PEER_OUTPUT] [PINNED_SDK_ROOTFS]}")
 output=$(realpath -m "${2:-$repo/target/a2/linux}")
-prefix="$work/rootfs"
+prefix=$(realpath -m "${3:-$work/rootfs}")
 sdk="$work/kysdk"
 revision=ebca32a08f6488ea23750943ded52119efd584d6
 
 [[ $(uname -sm) == 'Linux x86_64' ]]
-for tool in cc git meson ninja pkg-config cargo ffmpeg; do
+for tool in cc pkg-config cargo ffmpeg; do
     command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
 done
 [[ -f $output/libskyber_a1_codecs.so ]] || {
     echo "Stage the existing peer's transitional codec library with scripts/build-a2-linux.sh first." >&2
     exit 1
 }
-mkdir -p "$work" "$prefix" "$output"
-export MESON_PACKAGE_CACHE_DIR="$work/meson-packages"
-mkdir -p "$MESON_PACKAGE_CACHE_DIR"
-if [[ ! -d $sdk/.git ]]; then
-    git clone --no-checkout https://gitlab.com/kyber/core/kysdk.git "$sdk"
-fi
-git -C "$sdk" checkout --detach "$revision"
-git -C "$sdk" submodule update --init --recursive
-[[ $(git -C "$sdk" rev-parse HEAD) == "$revision" ]]
-
 # The SDK build installs its native dependencies under the chosen prefix.
 # Keep source, package archives and build trees in the same workspace for retries.
 system_pc=$(pkg-config --variable pc_path pkg-config)
-export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/lib/x86_64-linux-gnu/pkgconfig:$prefix/lib64/pkgconfig:$system_pc"
-if ! PKG_CONFIG_LIBDIR="${PKG_CONFIG_LIBDIR%:$system_pc}" pkg-config --exists libavconv libavgrab libavformat libvlc; then
-    (cd "$sdk/kymedia" && bash ./build-linux.sh -d -o "$prefix")
+sdk_pc="$prefix/lib/pkgconfig:$prefix/lib/x86_64-linux-gnu/pkgconfig:$prefix/lib64/pkgconfig"
+export PKG_CONFIG_LIBDIR="$sdk_pc:$system_pc"
+unset PKG_CONFIG_PATH
+if [[ -n ${3:-} ]]; then
+    PKG_CONFIG_LIBDIR="$sdk_pc" pkg-config --exists libavconv libavgrab libavformat libvlc || {
+        echo "Expected the installed Kyber SDK ($revision) at $prefix." >&2
+        exit 1
+    }
+else
+    for tool in git meson ninja; do
+        command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
+    done
+    mkdir -p "$work" "$prefix"
+    export MESON_PACKAGE_CACHE_DIR="$work/meson-packages"
+    mkdir -p "$MESON_PACKAGE_CACHE_DIR"
+    if [[ ! -d $sdk/.git ]]; then
+        git clone --no-checkout https://gitlab.com/kyber/core/kysdk.git "$sdk"
+    fi
+    git -C "$sdk" checkout --detach "$revision"
+    git -C "$sdk" submodule update --init --recursive
+    [[ $(git -C "$sdk" rev-parse HEAD) == "$revision" ]]
+    if ! PKG_CONFIG_LIBDIR="$sdk_pc" pkg-config --exists libavconv libavgrab libavformat libvlc; then
+        (cd "$sdk/kymedia" && bash ./build-linux.sh -d -o "$prefix")
+    fi
 fi
 
 cd "$repo"

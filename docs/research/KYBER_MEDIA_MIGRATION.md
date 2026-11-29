@@ -40,22 +40,33 @@ On Ubuntu 26.04, install the system prerequisites from the desktop administrator
 
 ```bash
 sudo apt install --no-install-recommends \
-  build-essential pkgconf meson ninja-build cmake nasm cargo-c \
+  build-essential pkgconf meson ninja-build cmake nasm \
   clang libclang-dev libssl-dev python3-jinja2 ffmpeg pulseaudio-utils \
   libpulse-dev libasound2-dev libegl-dev libgles-dev libvdpau-dev \
   libdrm-dev libva-dev libwayland-dev wayland-protocols libx11-dev \
   libx11-xcb-dev libxcb1-dev libxkbcommon-dev libcap-dev libxrandr-dev \
+  libxcb-randr0-dev libxcb-shm0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
   libv4l-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   bison flex lua5.4
 ```
 
 ```bash
+cargo +1.96.0 install cargo-c --version 0.10.25 --locked
 bash scripts/build-kyber-media-linux.sh build/kyber-media-linux
 python3 scripts/test-a1.py target/a2/linux/skyber-a1-vlc-peer \
   --kyber-rootfs build/kyber-media-linux/rootfs --audio-source tone --audio-duration 3
 ```
 
 The shared peer still requires the staged transitional A2 library. The launcher reuses the pinned source/build cache. Audio reports use local media PTS and stage clocks. The player exposes video frame callbacks and audio lifecycle events. The isolated avconv decode test counts decoded Opus sample frames, including final padding after codec pre-skip. The audio summary reports VLC decoded samples and device underruns as unavailable until render telemetry is collected.
+
+For incremental builds on WSL, clone Skyber under the Linux home directory and build with Ubuntu 26.04. Its GStreamer 1.28 provides `gst_message_get_details`, which the pinned capture library uses. Ubuntu 24.04 can build the GCC 13 transitional codec, which can then be staged next to the peer in the 26.04 checkout. To reuse an existing Linux SDK, verify its source revision matches the pin above and copy the install prefix into WSL. If it moves, update its pkg-config files to point to the new prefix before building:
+
+```bash
+bash scripts/build-kyber-media-linux.sh ~/.cache/skyber-gate-c1-peer \
+  target/a2/linux /path/to/pinned-sdk/rootfs
+```
+
+The third argument skips the SDK checkout and native build. Transfer the peer, both avconv probes and `libskyber_a1_codecs.so` to the same directory on the Ubuntu guest. Run the audio harness with `--kyber-rootfs` pointing to the matching SDK already installed on the guest.
 
 For a controlled LAN trial, stage one direction with `scripts/test-a2.py prepare --bind-address PRIVATE_IP --port 34829 --upstream-audio listener`. Use `initiator` for Linux → Windows and `both` for simultaneous audio when Windows is the listener. Transfer only the initiator's case directory to its host. Run `scripts/test-a2.py run PEER CASE --kyber-rootfs PINNED_ROOTFS` on both hosts, listener first. On a sending host, add `--microphone NAME` for live capture with headphones present on both ends. Without a microphone argument, that role sends a synthetic tone. Collect both result directories under the same run ID and run `scripts/test-a2.py verify RUN_DIRECTORY`. The verifier compares exact packet PTS and counts. Use synchronized clock measurements or an external signal for one-way latency across machines.
 
@@ -73,6 +84,7 @@ For a controlled LAN trial, stage one direction with `scripts/test-a2.py prepare
 - Windows Audio ETW was unavailable. WPR returned `0xc5585011` while enabling system performance profiling, so device underruns remain unmeasured.
 - Ubuntu 26.04 built pinned FFmpeg and avconv. Both native Linux probes built against that prefix. The standalone Opus input suite passed tone, silence, timestamp gaps, decoded sample counts and oversized PCM rejection.
 - Ubuntu 26.04 also built the pinned VLC libraries and linked the native Skyber peer. In the three-second authenticated synthetic loopback, capture delivered 144,000 PCM samples with no timestamp discontinuities, and all 151 Opus packets reached KyCom. A dedicated 48 kHz PipeWire sink monitor detected 2.7 seconds of the expected 997 Hz tone. The temporary sink was removed after the run. This verifies software playback through VLC and PipeWire.
+- Skyber `3ae296f` and both native probes built in the Ubuntu 26.04 WSL Linux-home checkout against a copy of the VirtualBox guest's matching pinned SDK. The transferred binaries passed SHA-256 verification. On the guest, the three-second authenticated bidirectional silence trial delivered all 151 Opus packets in each direction, with 144,000 PCM sample frames per sender and no reported missing samples at VLC. This verifies the build and transfer workflow and synthetic playback lifecycle.
 - The three-second authenticated Windows and Ubuntu LAN trials passed in both one-way directions and with simultaneous send and receive. Each sending track delivered all 151 Opus packets with identical sent and received timestamps. Both platforms reported VLC start and stop when receiving. The Ubuntu test account had only a virtual PipeWire sink. Physical headphone output and live bidirectional audio remain open.
 - Historical Windows headset microphone to Ubuntu VLC over the authenticated LAN, 25-second trial. The user heard playback on Ubuntu and reported noticeable lag. The Ubuntu sink monitor measured mean volume of -45.2 dB and peak volume of -10.5 dB. Ubuntu output volume was left unchanged. Windows captured 1,122,161 sample frames, with a maximum capture gap of 77,760 samples (1.62 seconds), and avconv emitted 1,168 Opus packets before the Kyber Opus graph failed while flushing with `Invalid argument`. The receiving peer reported missing peer completion. The run did not pass continuity or completion checks. End-to-end latency was not instrumented, so the perceived lag has no numeric measurement.
 - Live bidirectional audio gates the combined A/V work. Linux V4L2, independent screen-share migration, A/V timing measurements, and retirement of the remaining A1/A2 binaries and workflows are still open.
