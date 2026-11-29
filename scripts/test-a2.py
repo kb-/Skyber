@@ -41,7 +41,7 @@ def stamp() -> str:
 
 
 def prepare(address: str, port: int, audio_direction: str | None = None,
-            audio_duration: int = 5) -> None:
+            audio_duration: int = 5, audio_protocol: str | None = None) -> None:
     ip = ipaddress.IPv4Address(address)
     if not any(ip in ipaddress.IPv4Network(net) for net in
                ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")) or not 1 <= port <= 65535:
@@ -49,6 +49,8 @@ def prepare(address: str, port: int, audio_direction: str | None = None,
     run_id = stamp()
     if not 1 <= audio_duration <= 300:
         raise ValueError("upstream audio duration must be 1–300 seconds")
+    if audio_protocol is not None and audio_direction is None:
+        raise ValueError("audio protocol selection requires an upstream audio trial")
     scenarios = CASES if audio_direction is None else {
         "upstream-audio": ("audio", audio_direction, audio_duration * 1000, None),
     }
@@ -80,6 +82,7 @@ def prepare(address: str, port: int, audio_direction: str | None = None,
                 "duration_ms": duration, "screen_stop_ms": stop, "secret": token,
                 "fingerprint": "00" * 32 if role == "initiator" and scenario == "wrong-fingerprint" else pin,
                 ("bind_address" if role == "listener" else "remote_address"): str(ip),
+                **({"audio_protocol": audio_protocol} if audio_protocol else {}),
             })
             save(case / "run.json", {"run_id": run_id, "scenario": scenario, "role": role})
     cert.unlink()
@@ -314,6 +317,8 @@ def main() -> None:
     stage.add_argument("--upstream-audio", choices=("listener", "initiator", "both"),
                        help="prepare one upstream audio trial for the selected sending roles")
     stage.add_argument("--audio-duration", type=int, default=5)
+    stage.add_argument("--audio-protocol", choices=("reliable", "unreliable", "unreliable_fec"),
+                       help="select the microphone transport for the upstream audio trial")
     launch = commands.add_parser("run")
     launch.add_argument("peer", type=Path)
     launch.add_argument("case", type=Path)
@@ -330,7 +335,8 @@ def main() -> None:
     local.add_argument("--output", type=Path, default=Path("target/a2/local"))
     args = parser.parse_args()
     if args.command == "prepare":
-        prepare(args.bind_address, args.port, args.upstream_audio, args.audio_duration)
+        prepare(args.bind_address, args.port, args.upstream_audio, args.audio_duration,
+                args.audio_protocol)
     elif args.command == "run":
         run(args.peer, args.case, args.output, in_place=args.in_place,
             kyber_rootfs=args.kyber_rootfs, ffmpeg=args.ffmpeg, microphone=args.microphone)

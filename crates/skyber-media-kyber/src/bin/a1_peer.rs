@@ -96,6 +96,7 @@ struct Settings {
     upstream_avconv_decode: bool,
     upstream_ffmpeg: Option<FfmpegCamera>,
     upstream_audio: Option<upstream_audio::AudioRun>,
+    audio_protocol: Option<transport::AudioMode>,
     #[serde(default)]
     upstream_hd_trial: bool,
     #[serde(default)]
@@ -1850,10 +1851,26 @@ async fn run(
         };
         let mut endpoints = timeout(
             SETUP_TIMEOUT,
-            transport::register_tracks(&connection, role, selected(role), selected(remote_role)),
+            transport::register_tracks_with_protocols(
+                &connection,
+                role,
+                selected(role),
+                selected(remote_role),
+                transport::TrackProtocols {
+                    microphone: config.audio_protocol.unwrap_or(transport::AudioMode::Auto),
+                    ..transport::TrackProtocols::default()
+                },
+            ),
         )
         .await
         .context("Kyber track registration timed out")??;
+        if config.upstream_audio.is_some() {
+            eprintln!(
+                "SKYBER_AUDIO protocol send={:?} receive={:?}",
+                endpoints.effective_protocols().microphone,
+                endpoints.inbound_protocols().microphone
+            );
+        }
 
         let drain_timeout = if playback
             || upstream_vlc_video

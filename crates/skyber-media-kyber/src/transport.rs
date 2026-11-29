@@ -230,11 +230,17 @@ pub struct TrackEndpoints {
     pub inbound: Vec<Inbound>,
     control: types::DataProtocol,
     effective_protocols: EffectiveTrackProtocols,
+    inbound_protocols: EffectiveTrackProtocols,
 }
 
 impl TrackEndpoints {
     pub const fn effective_protocols(&self) -> EffectiveTrackProtocols {
         self.effective_protocols
+    }
+
+    /// Protocols selected by the sending peer for the registered inbound tracks.
+    pub const fn inbound_protocols(&self) -> EffectiveTrackProtocols {
+        self.inbound_protocols
     }
 
     pub async fn finish(&mut self, role: Role) -> Result<()> {
@@ -364,6 +370,7 @@ pub async fn register_tracks_with_protocols(
         outbound,
         inbound,
         control: (tx, rx),
+        inbound_protocols: remote_protocols,
         effective_protocols: EffectiveTrackProtocols {
             microphone: send
                 .contains(&Track::Microphone)

@@ -1081,7 +1081,9 @@ int main(int argc, char **argv) {
     if (graph.live) {
         if (live.microphone_name) {
             if (pump_native_microphone(&graph, &counters) == 0) result = 0;
-        } else if (!live.audio_channels) {
+            goto done;
+        }
+        if (!live.audio_channels) {
 #ifdef _WIN32
             reader = CreateThread(NULL, 0, live_reader, &live, 0, NULL);
             reader_started = reader != NULL;
