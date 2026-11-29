@@ -7,14 +7,17 @@
 #include <libavutil/frame.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixfmt.h>
+#include <libavutil/samplefmt.h>
 #include <libavutil/refstruct.h>
 #include <libavutil/time.h>
 #include <libavconv/avconv.h>
 #include <libavconv/dsink.h>
 #include <libavconv/dsrc.h>
 #include <libavconv/enc.h>
+#include <libavconv/filter.h>
 #include <libavconv/params.h>
 #include <libavconv/usernode.h>
+#include <libavgrab/avgrab.h>
 
 #include <errno.h>
 #include <math.h>
@@ -42,9 +45,7 @@
 #define HD_BYTES (HD_WIDTH * HD_HEIGHT * 3 / 2)
 #define MAX_LIVE_FRAMES 12000
 #define AUDIO_RATE 48000
-#define AUDIO_QUEUE_SAMPLES (AUDIO_RATE / 10)
-#define AUDIO_QUEUE_SLOTS 16
-#define AUDIO_QUEUE_WAIT_US 20000
+#define AUDIO_MAX_PACKET_SAMPLES (AUDIO_RATE / 10)
 #define AUDIO_MAX_US 360000000LL
 
 typedef struct LiveInput {
@@ -56,18 +57,24 @@ typedef struct LiveInput {
     pthread_cond_t ready;
 #endif
     AVFrame *pending;
-    AVFrame *audio_queue[AUDIO_QUEUE_SLOTS];
-    unsigned head, len, queued_samples, peak_samples;
     int audio_channels, audio_bitrate, audio_frame_ms;
+    const char *microphone_name;
+    uint64_t duration_ms;
     int done;
     int status;
     atomic_bool stopped;
     uint64_t frames;
     uint64_t replaced;
     uint64_t submitted;
-    uint64_t samples, near_silent_samples, discontinuities;
+    _Atomic uint64_t samples;
+    uint64_t near_silent_samples, discontinuities;
+    uint64_t signal_values;
+    int signal_channels;
     int64_t max_gap_samples;
+    int64_t last_pts_end_48k;
+    int have_pts;
     double sample_energy, peak_level;
+    atomic_int_fast64_t last_capture_us;
 } LiveInput;
 
 #ifdef _WIN32
@@ -86,6 +93,11 @@ typedef struct ProbeGraph {
     AVConvContext *context;
     AVConvDSrc *source;
     AVConvUserNode *user_source;
+    AVGrabProviderContext *grab_provider;
+    const AVGrabSourceSet *grab_sources;
+    AVGrabCapture *grab_capture;
+    AVConvFilterGraph *audio_filter;
+    int grab_stopped;
     LiveInput *live;
     AVConvEncoder *encoder;
     AVConvDSink *sink;
@@ -242,6 +254,43 @@ static int pump_until_end(ProbeGraph *graph, Counters *counters) {
     }
 }
 
+static int pump_native_microphone(ProbeGraph *graph, Counters *counters) {
+    int64_t startup_deadline = av_gettime() + 10 * AV_TIME_BASE;
+    uint64_t target_samples = graph->live->duration_ms * (AUDIO_RATE / 1000);
+    for (;;) {
+        uint64_t samples = atomic_load(&graph->live->samples);
+        if (samples >= target_samples) break;
+        const AVConvProgress *progress = NULL;
+        int64_t last_capture = atomic_load(&graph->live->last_capture_us);
+        int64_t wait_until = last_capture ? last_capture + 100000 : startup_deadline;
+        int status = avconv_wait(graph->context, wait_until, 0, &progress);
+        if (status == AVERROR(ETIMEDOUT)) {
+            if (atomic_load(&graph->live->samples) >= target_samples) break;
+            int64_t latest_capture = atomic_load(&graph->live->last_capture_us);
+            if (latest_capture && av_gettime() - latest_capture < 100000) continue;
+            fprintf(stderr, "native microphone capture stalled before requested sample count\n");
+            avgrab_capture_stop(graph->grab_capture);
+            graph->grab_stopped = 1;
+            return -1;
+        }
+        if (status == AVERROR_EOF) {
+            if (atomic_load(&graph->live->samples) < target_samples) {
+                fprintf(stderr, "native microphone ended before the requested sample count\n");
+                return -1;
+            }
+            return 0;
+        }
+        if (status < 0) {
+            report_av_error("waiting for native microphone", status);
+            return -1;
+        }
+        if (progress->nb_dsinks && receive_packets(graph, counters) < 0) return -1;
+    }
+    avgrab_capture_stop(graph->grab_capture);
+    graph->grab_stopped = 1;
+    return pump_until_end(graph, counters);
+}
+
 static int push_frame(ProbeGraph *graph, const uint8_t *pixels,
                       int64_t timestamp_us, Counters *counters) {
     AVFrame *frame = av_frame_alloc();
@@ -316,8 +365,21 @@ static int read_nut(void *opaque, uint8_t *buffer, int size) {
     LiveInput *live = opaque;
     if (atomic_load(&live->stopped)) return AVERROR_EXIT;
 #ifdef _WIN32
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD requested = (DWORD)size;
+    if (live->audio_channels && GetFileType(input) == FILE_TYPE_PIPE) {
+        DWORD available = 0;
+        while (!atomic_load(&live->stopped)) {
+            if (!PeekNamedPipe(input, NULL, 0, NULL, &available, NULL))
+                return GetLastError() == ERROR_BROKEN_PIPE ? AVERROR_EOF : AVERROR(EIO);
+            if (available) break;
+            Sleep(1);
+        }
+        if (atomic_load(&live->stopped)) return AVERROR_EXIT;
+        if (available < requested) requested = available;
+    }
     DWORD count = 0;
-    if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), buffer, (DWORD)size, &count, NULL)) {
+    if (!ReadFile(input, buffer, requested, &count, NULL)) {
         DWORD error = GetLastError();
         if (error == ERROR_BROKEN_PIPE || error == ERROR_HANDLE_EOF) return AVERROR_EOF;
         return error == ERROR_OPERATION_ABORTED ? AVERROR_EXIT : AVERROR(EIO);
@@ -337,39 +399,7 @@ static int read_nut(void *opaque, uint8_t *buffer, int size) {
 #endif
 }
 
-static int queue_audio(LiveInput *live, AVFrame *frame) {
-    int64_t deadline = av_gettime_relative() + AUDIO_QUEUE_WAIT_US;
-    live_lock(live);
-    unsigned queued = live->queued_samples + (unsigned)frame->nb_samples;
-    while ((queued > AUDIO_QUEUE_SAMPLES || live->len == AUDIO_QUEUE_SLOTS) &&
-           !atomic_load(&live->stopped) && av_gettime_relative() < deadline) {
-        // Give the encoder time to consume the oldest frames if the demuxer
-        // delivers a short burst. Keep the pending packet outside the FIFO.
-        live_unlock(live);
-        av_usleep(1000);
-        live_lock(live);
-        queued = live->queued_samples + (unsigned)frame->nb_samples;
-    }
-    if (atomic_load(&live->stopped)) {
-        live_unlock(live);
-        return AVERROR_EXIT;
-    }
-    if (queued > AUDIO_QUEUE_SAMPLES || live->len == AUDIO_QUEUE_SLOTS) {
-        live_unlock(live);
-        fprintf(stderr, "microphone queue overrun; ending audio track\n");
-        return AVERROR(ENOBUFS);
-    }
-    live->audio_queue[(live->head + live->len) % AUDIO_QUEUE_SLOTS] = frame;
-    ++live->len;
-    live->queued_samples = queued;
-    if (queued > live->peak_samples) live->peak_samples = queued;
-    ++live->frames;
-    live_wake(live);
-    live_unlock(live);
-    return 0;
-}
-
-static int read_pcm(LiveInput *live, AVFormatContext *format) {
+static int read_pcm(AVConvUserNode *node, LiveInput *live, AVFormatContext *format) {
     if (format->nb_streams != 1) return AVERROR_INVALIDDATA;
     AVStream *stream = format->streams[0];
     AVCodecParameters *params = stream->codecpar;
@@ -383,10 +413,11 @@ static int read_pcm(LiveInput *live, AVFormatContext *format) {
     const int stride = live->audio_channels * (int)sizeof(float);
     int64_t first = AV_NOPTS_VALUE, last = -1, expected = 0;
     int status;
+    int sent_parameters = 0;
     while ((status = av_read_frame(format, packet)) >= 0) {
         if (packet->stream_index != 0 || packet->size <= 0 || packet->size % stride ||
             (packet->flags & AV_PKT_FLAG_CORRUPT) || packet->pts == AV_NOPTS_VALUE ||
-            packet->size / stride > AUDIO_QUEUE_SAMPLES) {
+            packet->size / stride > AUDIO_MAX_PACKET_SAMPLES) {
             status = AVERROR_INVALIDDATA;
             break;
         }
@@ -445,11 +476,25 @@ static int read_pcm(LiveInput *live, AVFormatContext *format) {
         fprintf(stderr, "SKYBER_AUDIO ingress %lld %lld %d\n",
                 (long long)(av_rescale_q(pts, sample_clock, AV_TIME_BASE_Q) + 1),
                 stage_clock(), samples);
-        status = queue_audio(live, frame);
-        if (status < 0) {
-            av_frame_free(&frame);
-            break;
+        if (!sent_parameters) {
+            AVConvFrameParams *params = avconv_frame_params_alloc();
+            status = AVERROR(ENOMEM);
+            if (params) {
+                params->frame->format = frame->format;
+                params->frame->time_base = frame->time_base;
+                params->frame->sample_rate = frame->sample_rate;
+                status = av_channel_layout_copy(&params->frame->ch_layout, &frame->ch_layout);
+                if (status >= 0)
+                    status = avconv_usernode_send_frame_params(node, node->outputs[0], &params, 0);
+                avconv_frame_params_free(&params);
+            }
+            sent_parameters = status >= 0;
         }
+        if (status >= 0)
+            status = avconv_usernode_send_frame(node, node->outputs[0], frame, 0);
+        av_frame_free(&frame);
+        if (status < 0) break;
+        ++live->frames;
         live->samples += (unsigned)samples;
         live->near_silent_samples += near_silent;
         av_packet_unref(packet);
@@ -539,12 +584,7 @@ static int live_read_packets(LiveInput *live, AVFormatContext *format) {
     return status == AVERROR_EOF && live->frames && !format->pb->error ? 0 : status;
 }
 
-#ifdef _WIN32
-static DWORD WINAPI live_reader(void *opaque) {
-#else
-static void *live_reader(void *opaque) {
-#endif
-    LiveInput *live = opaque;
+static int read_live_input(LiveInput *live, AVConvUserNode *audio_node) {
     AVFormatContext *format = avformat_alloc_context();
     uint8_t *buffer = av_malloc(65536);
     AVIOContext *io = buffer ? avio_alloc_context(buffer, 65536, 0, live, read_nut, NULL, NULL) : NULL;
@@ -554,13 +594,23 @@ static void *live_reader(void *opaque) {
         format->pb = io;
         format->flags |= AVFMT_FLAG_CUSTOM_IO;
         status = avformat_open_input(&format, NULL, av_find_input_format("nut"), NULL);
-        if (status >= 0) status = live->audio_channels ? read_pcm(live, format)
+        if (status >= 0) status = audio_node ? read_pcm(audio_node, live, format)
                                                        : live_read_packets(live, format);
     }
     avformat_close_input(&format);
     if (io) av_freep(&io->buffer);
     else av_free(buffer);
     avio_context_free(&io);
+    return status;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI live_reader(void *opaque) {
+#else
+static void *live_reader(void *opaque) {
+#endif
+    LiveInput *live = opaque;
+    int status = read_live_input(live, NULL);
     live_lock(live);
     live->done = 1;
     live->status = status;
@@ -579,20 +629,17 @@ static void stop_live_source(AVConvUserNode *node) {
 
 static int live_source(AVConvUserNode *node) {
     LiveInput *live = node->opaque;
+    if (live->audio_channels) {
+        live->status = read_live_input(live, node);
+        return live->status;
+    }
     int sent_parameters = 0;
     for (;;) {
         live_lock(live);
-        while (!live->pending && !live->len && !live->done && !atomic_load(&live->stopped))
+        while (!live->pending && !live->done && !atomic_load(&live->stopped))
             live_wait(live);
         AVFrame *frame = live->pending;
         live->pending = NULL;
-        if (live->len) {
-            frame = live->audio_queue[live->head];
-            live->audio_queue[live->head] = NULL;
-            live->head = (live->head + 1) % AUDIO_QUEUE_SLOTS;
-            --live->len;
-            live->queued_samples -= (unsigned)frame->nb_samples;
-        }
         int stopped = atomic_load(&live->stopped);
         int status = live->status;
         live_unlock(live);
@@ -608,15 +655,10 @@ static int live_source(AVConvUserNode *node) {
             }
             params->frame->format = frame->format;
             params->frame->time_base = frame->time_base;
-            if (live->audio_channels) {
-                params->frame->sample_rate = frame->sample_rate;
-                status = av_channel_layout_copy(&params->frame->ch_layout, &frame->ch_layout);
-            } else {
-                params->frame->width = frame->width;
-                params->frame->height = frame->height;
-                params->frame_rate = (AVRational){30, 1};
-                status = av_frame_copy_props(params->frame, frame);
-            }
+            params->frame->width = frame->width;
+            params->frame->height = frame->height;
+            params->frame_rate = (AVRational){30, 1};
+            status = av_frame_copy_props(params->frame, frame);
             if (status >= 0)
                 status = avconv_usernode_send_frame_params(node, node->outputs[0], &params, 0);
             if (status < 0) {
@@ -633,6 +675,85 @@ static int live_source(AVConvUserNode *node) {
     }
 }
 
+static double native_audio_sample(const uint8_t *plane, int index,
+                                  enum AVSampleFormat format) {
+    switch (format) {
+    case AV_SAMPLE_FMT_U8: return ((const uint8_t *)plane)[index] / 128.0 - 1.0;
+    case AV_SAMPLE_FMT_S16: return ((const int16_t *)plane)[index] / 32768.0;
+    case AV_SAMPLE_FMT_S32: return ((const int32_t *)plane)[index] / 2147483648.0;
+    case AV_SAMPLE_FMT_S64: return (double)((const int64_t *)plane)[index] / 9223372036854775808.0;
+    case AV_SAMPLE_FMT_FLT: return ((const float *)plane)[index];
+    case AV_SAMPLE_FMT_DBL: return ((const double *)plane)[index];
+    default: return NAN;
+    }
+}
+
+static int native_audio_frame(AVGrabCapture *capture, unsigned *stream_index,
+                              AVFrame *frame, unsigned flags_in, unsigned *flags_out) {
+    (void)stream_index;
+    const unsigned known = AVGRAB_CAPTURE_HOOK_FLAG_IN_REPEAT |
+                          AVGRAB_CAPTURE_HOOK_FLAG_IN_HEARTBEAT;
+    if (flags_in & ~known) return AVERROR(ENOSYS);
+    *flags_out = 0;
+    if ((flags_in & known) || !frame || frame->nb_samples <= 0) return 0;
+    LiveInput *live = capture->opaque;
+    int channels = frame->ch_layout.nb_channels;
+    int rate = frame->sample_rate;
+    if (!live || channels <= 0 || channels > 32 || rate <= 0 ||
+        frame->format < 0 || frame->format >= AV_SAMPLE_FMT_NB)
+        return AVERROR_INVALIDDATA;
+    enum AVSampleFormat packed = av_get_packed_sample_fmt((enum AVSampleFormat)frame->format);
+    int bytes = av_get_bytes_per_sample(packed);
+    int planar = av_sample_fmt_is_planar((enum AVSampleFormat)frame->format);
+    if (bytes <= 0 || !frame->extended_data || !frame->extended_data[0])
+        return AVERROR_INVALIDDATA;
+    for (int ch = 0; ch < channels; ++ch)
+        if (!frame->extended_data[planar ? ch : 0]) return AVERROR_INVALIDDATA;
+    if (live->signal_channels && live->signal_channels != channels) return AVERROR_INVALIDDATA;
+    live->signal_channels = channels;
+
+    uint64_t samples_48k = (uint64_t)av_rescale_q(frame->nb_samples,
+        (AVRational){1, rate}, (AVRational){1, AUDIO_RATE});
+    int64_t pts_48k = AV_NOPTS_VALUE;
+    if (frame->pts != AV_NOPTS_VALUE && frame->time_base.num > 0 && frame->time_base.den > 0)
+        pts_48k = av_rescale_q(frame->pts, frame->time_base, (AVRational){1, AUDIO_RATE});
+    if (pts_48k != AV_NOPTS_VALUE) {
+        if (live->have_pts && llabs(pts_48k - live->last_pts_end_48k) > AUDIO_RATE / 500) {
+            ++live->discontinuities;
+            int64_t gap = llabs(pts_48k - live->last_pts_end_48k);
+            if (gap > live->max_gap_samples) live->max_gap_samples = gap;
+        }
+        live->last_pts_end_48k = pts_48k + (int64_t)samples_48k;
+        live->have_pts = 1;
+        fprintf(stderr, "SKYBER_AUDIO ingress %lld %lld %llu\n",
+                (long long)av_rescale_q(pts_48k, (AVRational){1, AUDIO_RATE}, AV_TIME_BASE_Q),
+                stage_clock(), (unsigned long long)samples_48k);
+    }
+    uint64_t quiet_samples = 0;
+    for (int i = 0; i < frame->nb_samples; ++i) {
+        double frame_peak = 0.0;
+        for (int ch = 0; ch < channels; ++ch) {
+            int sample_index = planar ? i : i * channels + ch;
+            double value = native_audio_sample(frame->extended_data[planar ? ch : 0],
+                                                sample_index, packed);
+            if (!isfinite(value)) return AVERROR_INVALIDDATA;
+            double magnitude = fabs(value);
+            if (magnitude > frame_peak) frame_peak = magnitude;
+            live->sample_energy += value * value;
+            ++live->signal_values;
+        }
+        if (frame_peak <= 0.001) ++quiet_samples;
+        if (frame_peak > live->peak_level) live->peak_level = frame_peak;
+    }
+    live->samples += samples_48k;
+    live->near_silent_samples += av_rescale_q((int64_t)quiet_samples,
+        (AVRational){1, rate}, (AVRational){1, AUDIO_RATE});
+    ++live->frames;
+    int64_t now_us = av_gettime();
+    atomic_store(&live->last_capture_us, now_us);
+    return 0;
+}
+
 static int create_graph(ProbeGraph *graph) {
     int status;
     int audio = graph->live && graph->live->audio_channels;
@@ -643,7 +764,58 @@ static int create_graph(ProbeGraph *graph) {
         return -1;
     }
     AVConvHandle source_handle;
-    if (graph->live) {
+    if (audio && graph->live->microphone_name) {
+        const char *provider_name =
+#ifdef _WIN32
+            "wasapi";
+#else
+            "pulse";
+#endif
+        const AVGrabProvider *provider = avgrab_provider_by_name(provider_name);
+        if (!provider) {
+            fprintf(stderr, "pinned microphone provider is unavailable: %s\n", provider_name);
+            return -1;
+        }
+        graph->grab_provider = avgrab_provider_alloc(provider);
+        if (!graph->grab_provider) return -1;
+        status = avgrab_provider_init(graph->grab_provider);
+        if (status < 0) goto fail_source;
+        status = avgrab_provider_sources(graph->grab_provider, &graph->grab_sources,
+            1u << AVCONV_HANDLE_PAYLOAD_FRAME,
+            UINT64_C(1) << AVGRAB_SOURCE_TYPE_MICROPHONE, 0);
+        if (status < 0) goto fail_source;
+        void *iter = NULL;
+        const AVGrabSource *source;
+        const AVGrabSource *selected = NULL;
+        while ((source = avgrab_sources_iterate(graph->grab_sources, &iter))) {
+            if (source->name && strcmp(source->name, graph->live->microphone_name) == 0) {
+                if (selected) {
+                    fprintf(stderr, "microphone name is ambiguous; use a unique provider name\n");
+                    status = AVERROR(EEXIST);
+                    goto fail_source;
+                }
+                selected = source;
+            }
+        }
+        if (!selected) {
+            fprintf(stderr, "selected native microphone was not found: %s\n",
+                    graph->live->microphone_name);
+            status = AVERROR(ENODEV);
+            goto fail_source;
+        }
+        status = avgrab_capture_create(selected, 0, NULL, 0, &graph->grab_capture);
+        if (status < 0) goto fail_source;
+        if (!graph->grab_capture->params) {
+            status = AVERROR(EINVAL);
+            goto fail_source;
+        }
+        graph->grab_capture->params->epoch = av_gettime_relative();
+        graph->grab_capture->opaque = graph->live;
+        graph->grab_capture->hooks->on_frame = native_audio_frame;
+        status = avgrab_capture_init(graph->grab_capture, graph->context);
+        if (status < 0) goto fail_source;
+        source_handle = graph->grab_capture->streams[0]->hdl;
+    } else if (graph->live) {
         status = avconv_usernode_create(graph->context, &graph->user_source,
                                        AVCONV_USER_NODE_FLAG_NO_THROTTLE);
         if (status < 0) goto fail_source;
@@ -699,6 +871,20 @@ static int create_graph(ProbeGraph *graph) {
         // the microsecond time base and preserve the actual input cadence.
     }
     codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    if (audio && graph->live->microphone_name) {
+        char filter_desc[80];
+        snprintf(filter_desc, sizeof(filter_desc),
+                 "aresample=osr=48000:ochl=%s:osf=flt",
+                 graph->live->audio_channels == 1 ? "mono" : "stereo");
+        status = avconv_fg_create(graph->context, &graph->audio_filter,
+                                  filter_desc, NULL, 0);
+        if (status < 0) goto fail_encoder_init;
+        status = avconv_fg_out_params_from_enc(graph->audio_filter->outputs[0]->params,
+                                                graph->encoder->enc_ctx);
+        if (status < 0) goto fail_encoder_init;
+        status = avconv_fg_init(graph->audio_filter);
+        if (status < 0) goto fail_encoder_init;
+    }
     status = avconv_enc_init(graph->encoder);
     if (status < 0) goto fail_encoder_init;
     status = avconv_dsink_create(graph->context, &graph->sink,
@@ -706,13 +892,20 @@ static int create_graph(ProbeGraph *graph) {
     if (status < 0) goto fail_sink;
     status = avconv_dsink_init(graph->sink);
     if (status < 0) goto fail_sink_init;
-    status = avconv_connect(graph->context, source_handle,
+    AVConvHandle graph_output = source_handle;
+    if (audio && graph->live->microphone_name) {
+        status = avconv_connect(graph->context, source_handle,
+                                graph->audio_filter->inputs[0]->hdl, 0);
+        if (status < 0) goto fail_connect_in;
+        graph_output = graph->audio_filter->outputs[0]->hdl;
+    }
+    status = avconv_connect(graph->context, graph_output,
                             graph->encoder->hdl_in, 0);
     if (status < 0) goto fail_connect_in;
     status = avconv_connect(graph->context, graph->encoder->hdl_out,
                             graph->sink->hdl, 0);
     if (status < 0) goto fail_connect_out;
-    if (graph->live) {
+    if (graph->live && !audio) {
         status = avconv_node_queue_size(graph->context, graph->encoder->hdl_in, 1, 0);
         if (status < 0) goto fail_start;
         status = avconv_node_queue_size(graph->context, graph->sink->hdl, 2, 0);
@@ -720,7 +913,7 @@ static int create_graph(ProbeGraph *graph) {
     }
     if (audio) {
         AVConvHandle sync;
-        status = avconv_add_sq_enc(graph->context, 100000, NULL, &sync);
+        status = avconv_add_sq_enc(graph->context, 1000000, NULL, &sync);
         if (status < 0) goto fail_start;
         status = avconv_sq_add_enc(graph->context, sync, graph->encoder->hdl_in, 1, UINT64_MAX);
         if (status < 0) goto fail_start;
@@ -745,8 +938,44 @@ fail_source:
 
 static void destroy_graph(ProbeGraph *graph) {
     if (!graph->context) return;
+    if (graph->grab_capture && !graph->grab_stopped)
+        avgrab_capture_stop(graph->grab_capture);
     if (graph->started) avconv_stop(graph->context, NULL);
     avconv_free(&graph->context);
+    av_refstruct_unref(&graph->grab_capture);
+    av_refstruct_unref(&graph->grab_sources);
+    av_refstruct_unref(&graph->grab_provider);
+}
+
+
+static int list_microphones(void) {
+#ifdef _WIN32
+    const char *provider_name = "wasapi";
+#else
+    const char *provider_name = "pulse";
+#endif
+    const AVGrabProvider *provider = avgrab_provider_by_name(provider_name);
+    if (!provider) {
+        fprintf(stderr, "pinned avgrab provider is unavailable: %s\n", provider_name);
+        return 1;
+    }
+    AVGrabProviderContext *context = avgrab_provider_alloc(provider);
+    if (!context) return 1;
+    int status = avgrab_provider_init(context);
+    const AVGrabSourceSet *sources = NULL;
+    if (status >= 0)
+        status = avgrab_provider_sources(context, &sources,
+            1u << AVCONV_HANDLE_PAYLOAD_FRAME,
+            UINT64_C(1) << AVGRAB_SOURCE_TYPE_MICROPHONE, 0);
+    if (status < 0) report_av_error("enumerating native microphones", status);
+    void *iter = NULL;
+    const AVGrabSource *source;
+    while (status >= 0 && (source = avgrab_sources_iterate(sources, &iter))) {
+        if (source->name) puts(source->name);
+    }
+    av_refstruct_unref(&sources);
+    av_refstruct_unref(&context);
+    return status < 0;
 }
 
 static unsigned long parse_unsigned(const char *input) {
@@ -771,8 +1000,14 @@ int main(int argc, char **argv) {
 #endif
     int reader_started = 0;
 
+    atomic_init(&live.stopped, 0);
+    atomic_init(&live.samples, 0);
+    atomic_init(&live.last_capture_us, 0);
+
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--emit") == 0) {
+        if (strcmp(argv[i], "--list-microphones") == 0) {
+            return list_microphones();
+        } else if (strcmp(argv[i], "--emit") == 0) {
             counters.emit_records = 1;
         } else if (strcmp(argv[i], "--nut-hd") == 0) {
             if (graph.live) return 64;
@@ -788,6 +1023,21 @@ int main(int argc, char **argv) {
             live.audio_bitrate = (int)bitrate;
             live.audio_frame_ms = (int)frame_ms;
             graph.live = &live;
+        } else if (strcmp(argv[i], "--native-microphone") == 0 && i + 5 < argc) {
+            if (graph.live) return 64;
+            live.microphone_name = argv[++i];
+            live.duration_ms = parse_unsigned(argv[++i]);
+            unsigned long channels = parse_unsigned(argv[++i]);
+            unsigned long bitrate = parse_unsigned(argv[++i]);
+            unsigned long frame_ms = parse_unsigned(argv[++i]);
+            if (!*live.microphone_name || live.duration_ms < 2000 ||
+                live.duration_ms > AUDIO_MAX_US / 1000 ||
+                (channels != 1 && channels != 2) || bitrate < 16000 || bitrate > 128000 ||
+                (frame_ms != 10 && frame_ms != 20 && frame_ms != 40)) return 64;
+            live.audio_channels = (int)channels;
+            live.audio_bitrate = (int)bitrate;
+            live.audio_frame_ms = (int)frame_ms;
+            graph.live = &live;
         } else if (strcmp(argv[i], "--synthetic") == 0 && i + 1 < argc) {
             char *end = NULL;
             unsigned long parsed = strtoul(argv[++i], &end, 10);
@@ -798,7 +1048,7 @@ int main(int argc, char **argv) {
             synthetic_frames = (unsigned)parsed;
         } else {
             fprintf(stderr,
-                    "usage: probe [--emit] [--synthetic FRAMES | --nut-hd | --nut-audio CHANNELS BITRATE FRAME_MS]\n");
+                    "usage: probe [--list-microphones | --emit] [--synthetic FRAMES | --nut-hd | --nut-audio CHANNELS BITRATE FRAME_MS | --native-microphone NAME DURATION_MS CHANNELS BITRATE FRAME_MS]\n");
             return 64;
         }
     }
@@ -815,22 +1065,26 @@ int main(int argc, char **argv) {
         }
     }
 #ifdef _WIN32
-    if (_setmode(_fileno(stdin), _O_BINARY) == -1) {
+    if (!live.microphone_name && _setmode(_fileno(stdin), _O_BINARY) == -1) {
         perror("setting binary camera input mode");
         goto done;
     }
 #endif
     if (create_graph(&graph) < 0) goto done;
     if (graph.live) {
+        if (live.microphone_name) {
+            if (pump_native_microphone(&graph, &counters) == 0) result = 0;
+        } else if (!live.audio_channels) {
 #ifdef _WIN32
-        reader = CreateThread(NULL, 0, live_reader, &live, 0, NULL);
-        reader_started = reader != NULL;
+            reader = CreateThread(NULL, 0, live_reader, &live, 0, NULL);
+            reader_started = reader != NULL;
 #else
-        reader_started = pthread_create(&reader, NULL, live_reader, &live) == 0;
+            reader_started = pthread_create(&reader, NULL, live_reader, &live) == 0;
 #endif
-        if (!reader_started) {
-            fprintf(stderr, "could not start NUT capture reader\n");
-            goto done;
+            if (!reader_started) {
+                fprintf(stderr, "could not start NUT capture reader\n");
+                goto done;
+            }
         }
         if (pump_until_end(&graph, &counters) == 0) result = 0;
         goto done;
@@ -867,26 +1121,36 @@ done:
         pthread_join(reader, NULL);
 #endif
         av_frame_free(&live.pending);
-        for (unsigned i = 0; i < AUDIO_QUEUE_SLOTS; ++i) av_frame_free(&live.audio_queue[i]);
+    }
+    if (graph.live) {
         if (live.status < 0) {
             report_av_error("reading NUT input", live.status);
             result = 1;
         }
         counters.frames = live.frames;
-        if (live.audio_channels) {
-            double rms = live.samples ? sqrt(live.sample_energy /
-                         ((double)live.samples * live.audio_channels)) : 0;
+        if (live.microphone_name) {
+            double rms = live.signal_values ? sqrt(live.sample_energy / live.signal_values) : 0;
             fprintf(stderr,
-                    "SKYBER_AUDIO counts %llu %llu %llu %llu %u %lld %.9f %.9f\n",
+                    "SKYBER_AUDIO counts %llu %llu %llu %llu %lld %.9f %.9f\n",
                     (unsigned long long)live.samples,
                     (unsigned long long)live.near_silent_samples,
                     (unsigned long long)live.discontinuities,
-                    (unsigned long long)counters.packets, live.peak_samples,
+                    (unsigned long long)counters.packets,
+                    (long long)live.max_gap_samples, rms, live.peak_level);
+        } else if (live.audio_channels) {
+            double rms = live.signal_values ? sqrt(live.sample_energy / live.signal_values) : 0;
+            fprintf(stderr,
+                    "SKYBER_AUDIO counts %llu %llu %llu %llu %lld %.9f %.9f\n",
+                    (unsigned long long)live.samples,
+                    (unsigned long long)live.near_silent_samples,
+                    (unsigned long long)live.discontinuities,
+                    (unsigned long long)counters.packets,
                     (long long)live.max_gap_samples, rms, live.peak_level);
         } else fprintf(stderr, "SKYBER_HD counts %llu %llu %llu %llu\n",
                 (unsigned long long)live.frames, (unsigned long long)live.replaced,
                 (unsigned long long)live.submitted, (unsigned long long)counters.packets);
-        if (!counters.frames || !counters.packets || !counters.config_records) result = 2;
+        if ((!live.audio_channels && !counters.frames) ||
+            !counters.packets || !counters.config_records) result = 2;
     }
     fprintf(counters.emit_records ? stderr : stdout,
             "{\"frames\": %llu, \"packets\": %llu, \"encoded_bytes\": %llu, \"keyframes\": %llu, \"codec_config_bytes\": %llu}\n",

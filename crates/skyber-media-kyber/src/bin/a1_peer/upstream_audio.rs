@@ -85,10 +85,10 @@ impl AudioRun {
             sending == self.capture.is_some(),
             "audio source must match the sending role"
         );
-        if sending {
+        if sending && !matches!(self.capture.as_ref(), Some(Source::Microphone(_))) {
             ensure!(
                 self.ffmpeg.as_ref().is_some_and(|path| path.is_absolute()),
-                "expected an absolute FFmpeg path"
+                "synthetic audio requires an absolute FFmpeg path"
             );
         }
         if let Some(Source::Microphone(device)) = &self.capture {
@@ -100,18 +100,14 @@ impl AudioRun {
                     && name.len() <= 256
                     && !name.chars().any(char::is_control)
                     && !matches!(lowered.as_str(), "default" | "dummy")
+                    && !lowered.starts_with("device:")
                     && !lowered.contains("stereo mix")
                     && !lowered.contains("what u hear")
                     && !lowered.contains("loopback")
                     && !lowered.ends_with(".monitor")
-                    && if cfg!(windows) {
-                        !name.contains(':')
-                    } else {
-                        name.starts_with("alsa_input.")
-                            && name
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
-                    },
+                    && !name.contains("monitor of")
+                    && !name.contains("stereo mix")
+                    && (!cfg!(windows) || (!name.contains(':') && !name.contains('='))),
                 "select an explicit physical microphone"
             );
         }
@@ -144,19 +140,7 @@ fn capture_command(config: &AudioRun, duration_ms: u64) -> Result<Command> {
                 .args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono"])
                 .args(["-af", "arealtime"]);
         }
-        Source::Microphone(device) if cfg!(windows) => {
-            ffmpeg
-                .args(["-f", "dshow", "-audio_buffer_size", "20", "-i"])
-                .arg(format!("audio={device}"));
-        }
-        Source::Microphone(device) => {
-            let fragment = u32::from(profile.samples()) * u32::from(profile.channels()) * 2;
-            ffmpeg
-                .args(["-f", "pulse", "-sample_rate", "48000", "-channels"])
-                .arg(profile.channels().to_string())
-                .args(["-fragment_size", &fragment.to_string(), "-i"])
-                .arg(device);
-        }
+        Source::Microphone(_) => anyhow::bail!("physical microphones use Kyber avgrab directly"),
     }
     ffmpeg
         .args([
@@ -194,48 +178,81 @@ pub(super) async fn publish(
         .await
         .context("timed out opening upstream microphone endpoint")?
         .context("open upstream microphone endpoint")?;
-    let (pcm_input, pcm_output) = std::io::pipe().context("create local PCM pipe")?;
     let filename = if cfg!(windows) {
         "skyber-avconv-frame-probe.exe"
     } else {
         "skyber-avconv-frame-probe"
     };
     let encoder = std::env::current_exe()?.with_file_name(filename);
-    let mut avconv = Command::new(encoder)
-        .args(["--emit", "--nut-audio"])
+    let microphone = match config.capture.as_ref() {
+        Some(Source::Microphone(name)) => Some(name.as_str()),
+        _ => None,
+    };
+    ensure!(
+        microphone.is_none() || duration_ms >= 2_000,
+        "native microphone runs need at least 2 seconds for clean upstream Opus flush"
+    );
+    let (pcm_input, pcm_output) = if microphone.is_none() {
+        let (input, output) = std::io::pipe().context("create synthetic PCM pipe")?;
+        (Some(input), Some(output))
+    } else {
+        (None, None)
+    };
+    let mut avconv_command = Command::new(encoder);
+    avconv_command.arg("--emit");
+    if let Some(name) = microphone {
+        avconv_command
+            .args(["--native-microphone", name])
+            .arg(duration_ms.to_string());
+    } else {
+        avconv_command.args(["--nut-audio"]);
+    }
+    avconv_command
         .arg(config.profile.channels().to_string())
         .arg(config.profile.bitrate().to_string())
         .arg(config.profile.frame_ms().to_string())
-        .stdin(Stdio::from(pcm_input))
+        .stdin(pcm_input.map_or(Stdio::null(), Stdio::from))
         .stdout(Stdio::piped())
         .stderr(std::fs::File::create(
             config.logs.join("avconv-audio.stderr"),
         )?)
-        .kill_on_drop(true)
-        .spawn()
-        .context("start pinned Kyber Opus graph")?;
-    let mut stdout = avconv.stdout.take().context("missing Opus record pipe")?;
-    let mut capture_command = capture_command(&config, duration_ms)?;
-    capture_command
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(pcm_output))
-        .stderr(std::fs::File::create(
-            config.logs.join("ffmpeg-audio.stderr"),
-        )?)
         .kill_on_drop(true);
-    let capture_result = capture_command.spawn();
-    // Command retains its copy of the pipe writer. Drop it before waiting for EOF.
-    drop(capture_command);
-    let mut capture = match capture_result {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = avconv.kill().await;
-            return Err(error).context("start FFmpeg microphone capture");
+    let mut avconv = avconv_command
+        .spawn()
+        .context("start pinned Kyber microphone/Opus graph")?;
+    let mut stdout = avconv.stdout.take().context("missing Opus record pipe")?;
+    let mut capture = if microphone.is_none() {
+        let mut command = capture_command(&config, duration_ms)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(
+                pcm_output.context("missing synthetic PCM pipe")?,
+            ))
+            .stderr(std::fs::File::create(
+                config.logs.join("ffmpeg-audio.stderr"),
+            )?)
+            .kill_on_drop(true);
+        match command.spawn() {
+            Ok(child) => Some(child),
+            Err(error) => {
+                let _ = avconv.kill().await;
+                return Err(error).context("start FFmpeg synthetic audio source");
+            }
         }
+    } else {
+        None
     };
-    for (name, id) in [("ffmpeg", capture.id()), ("avconv", avconv.id())] {
+    for (name, id) in [
+        ("ffmpeg", capture.as_ref().and_then(|child| child.id())),
+        ("avconv", avconv.id()),
+    ] {
         if let Some(id) = id {
-            eprintln!("SKYBER_HD child {name} {id}");
+            let marker = if microphone.is_some() {
+                "SKYBER_AUDIO"
+            } else {
+                "SKYBER_HD"
+            };
+            eprintln!("{marker} child {name} {id}");
         }
     }
     let stream = async {
@@ -303,11 +320,18 @@ pub(super) async fn publish(
         Ok::<_, anyhow::Error>(timing)
     };
     let result = tokio::try_join!(stream, async {
-        ensure!(capture.wait().await?.success(), "FFmpeg capture failed");
+        if let Some(capture) = capture.as_mut() {
+            ensure!(
+                capture.wait().await?.success(),
+                "FFmpeg synthetic source failed"
+            );
+        }
         Ok(())
     });
     if result.is_err() {
-        let _ = capture.kill().await;
+        if let Some(capture) = capture.as_mut() {
+            let _ = capture.kill().await;
+        }
         let _ = avconv.kill().await;
     }
     let (timing, ()) = result?;
@@ -556,7 +580,6 @@ mod tests {
 
     #[test]
     fn rejects_nonphysical_capture_selectors() -> Result<()> {
-        let executable = std::env::current_exe()?;
         for name in [
             "default",
             "Stereo Mix",
@@ -565,12 +588,36 @@ mod tests {
         ] {
             let mut input = AudioRun {
                 capture: Some(Source::Microphone(name.to_owned())),
-                ffmpeg: Some(executable.clone()),
+                ffmpeg: None,
                 profile: OpusProfile::default(),
                 logs: PathBuf::new(),
             };
             assert!(input.configure(Path::new("."), true).is_err(), "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_microphone_does_not_require_ffmpeg() -> Result<()> {
+        let mut input = AudioRun {
+            capture: Some(Source::Microphone("Microphone Array".to_owned())),
+            ffmpeg: None,
+            profile: OpusProfile::default(),
+            logs: PathBuf::new(),
+        };
+        input.configure(Path::new("."), true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_source_still_requires_ffmpeg() -> Result<()> {
+        let mut input = AudioRun {
+            capture: Some(Source::Tone),
+            ffmpeg: None,
+            profile: OpusProfile::default(),
+            logs: PathBuf::new(),
+        };
+        assert!(input.configure(Path::new("."), true).is_err());
         Ok(())
     }
 }

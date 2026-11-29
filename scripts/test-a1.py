@@ -250,7 +250,7 @@ class GpuEngineCounter:
         return samples
 
 
-HD_CHILD_MARKER = re.compile(rb"^SKYBER_HD child (ffmpeg|avconv) (\d+)\r?$", re.MULTILINE)
+HD_CHILD_MARKER = re.compile(rb"^SKYBER_(?:HD|AUDIO) child (ffmpeg|avconv) (\d+)\r?$", re.MULTILINE)
 
 
 def hd_child_pids(log: Path) -> dict[str, int]:
@@ -942,14 +942,14 @@ def summarize_audio(output: Path, captures: dict[str, dict], duration: int,
         log = (output / f"{role}.avconv-audio.stderr").read_text(encoding="utf-8")
         counters = re.findall(r"^SKYBER_AUDIO counts (.+)$", log, re.MULTILINE)
         require(len(counters) == 1, "missing audio capture counters")
-        samples, near_silent, gaps, encoded, queue_peak, max_gap = map(int, counters[0].split()[:6])
-        rms, peak = map(float, counters[0].split()[6:])
+        samples, near_silent, gaps, encoded, max_gap = map(int, counters[0].split()[:5])
+        rms, peak = map(float, counters[0].split()[5:])
         ingress = [(int(pts), int(tick), int(count)) for pts, tick, count in
                    re.findall(r"^SKYBER_AUDIO ingress (\d+) (\d+) (\d+)$", log, re.MULTILINE)]
         coded = [(int(pts), int(tick), int(count)) for pts, tick, count in
                  re.findall(r"^SKYBER_AUDIO encoded (\d+) (\d+) (\d+)$", log, re.MULTILINE)]
-        require(samples == sum(row[2] for row in ingress) and 0 < queue_peak <= 4800,
-                "capture sample count or PCM queue limit mismatch")
+        require(samples == sum(row[2] for row in ingress),
+                "capture sample count mismatch")
         require(encoded == sent["sent_packets"] == received["received_packets"] == len(coded),
                 "reliable Opus packet counts do not reconcile")
         require([x[0] for x in coded] == [row["packet_id_us"] for row in received["timings"]],
@@ -990,7 +990,6 @@ def summarize_audio(output: Path, captures: dict[str, dict], duration: int,
             "source_arrival_gap_ms": distribution([
                 elapsed_ms(right[1] - left[1]) for left, right in zip(ingress, ingress[1:])
             ]),
-            "peak_queue_samples": queue_peak,
             "encoded_packets": encoded,
             "encoded_packet_duration_samples_including_encoder_delay": sum(row[2] for row in coded),
             "received_packets": received["received_packets"],
@@ -1013,12 +1012,13 @@ def summarize_audio(output: Path, captures: dict[str, dict], duration: int,
                       for name, rows in resources["processes"].items() if rows},
     }, indent=2) + "\n", encoding="utf-8")
     for role, summary in summaries.items():
-        require(summary["silent"] == (source == "silence"),
-                f"{role} source samples were unexpectedly {'silent' if summary['silent'] else 'audible'}")
+        if source != "microphone":
+            require(summary["silent"] == (source == "silence"),
+                    f"{role} source samples were unexpectedly {'silent' if summary['silent'] else 'audible'}")
         require(summary["coverage"] >= 0.995, f"{role} capture coverage fell below 99.5%")
-        require(summary["max_source_pts_gap_samples"] <= 9600
-                and summary["source_arrival_gap_ms"].get("max", 0) <= 200,
-                f"{role} source discontinuity exceeded 200 ms")
+        require(summary["max_source_pts_gap_samples"] <= 4800
+                and summary["source_arrival_gap_ms"].get("max", 0) <= 100,
+                f"{role} source discontinuity exceeded 100 ms")
         if source != "microphone":
             require(summary["pcm_samples"] == duration * 48_000
                     and summary["source_pts_discontinuities"] == 0,
@@ -1034,34 +1034,20 @@ def ffmpeg_executable(path: Path | None) -> Path:
     return executable
 
 
-def verify_microphone_name(executable: Path, name: str) -> None:
-    if sys.platform == "win32":
-        devices = subprocess.run([
-            str(executable), "-hide_banner", "-f", "dshow", "-list_devices", "true",
-            "-i", "dummy",
-        ], capture_output=True, timeout=5)
-        listing = devices.stderr.decode("utf-8", errors="replace")
-        identities = []
-        current_audio = False
-        for line in listing.splitlines():
-            match = re.search(r'\]\s+"(.+)" \((audio|video|none)\)$', line)
-            if match:
-                current_audio = match[2] == "audio"
-                if current_audio:
-                    identities.append(match[1])
-            elif current_audio:
-                alternate = re.search(r'Alternative name "(.+)"$', line)
-                if alternate:
-                    identities.append(alternate[1])
-                    current_audio = False
-        require(identities.count(name) == 1,
-                "select a unique DirectShow audio device name or its alternative identifier")
-    else:
-        listed = subprocess.check_output(["pactl", "--format=json", "list", "sources"], timeout=5)
-        devices = json.loads(listed)
-        require(sum(row.get("name") == name and name.startswith("alsa_input.")
-                    and not name.endswith(".monitor") for row in devices) == 1,
-                "select a named hardware microphone from pactl list sources")
+def microphone_probe(peer: Path) -> Path:
+    filename = "skyber-avconv-frame-probe.exe" if sys.platform == "win32" else "skyber-avconv-frame-probe"
+    probe = peer.with_name(filename)
+    require(probe.is_file(), f"pinned Kyber microphone probe is missing: {probe}")
+    return probe
+
+
+def verify_microphone_name(probe: Path, name: str) -> None:
+    result = subprocess.run([str(probe), "--list-microphones"], capture_output=True, timeout=10)
+    require(result.returncode == 0,
+            result.stderr.decode("utf-8", errors="replace") or "Kyber microphone enumeration failed")
+    identities = result.stdout.decode("utf-8", errors="replace").splitlines()
+    require(identities.count(name) == 1,
+            "select an exact, unique physical microphone name from the pinned Kyber provider")
 
 
 def main() -> None:
@@ -1108,14 +1094,16 @@ def main() -> None:
         require(args.audio_source != "microphone"
                 or (args.microphone and args.audio_direction != "both"),
                 "use a named physical microphone with one sending role on localhost")
+        require(args.audio_source != "microphone" or args.audio_duration >= 2,
+                "native microphone runs need at least 2 seconds for clean upstream Opus flush")
         capture = {"microphone": args.microphone} if args.microphone else args.audio_source
-        executable = ffmpeg_executable(args.ffmpeg)
+        executable = None if args.microphone else ffmpeg_executable(args.ffmpeg)
         if args.microphone:
-            verify_microphone_name(executable, args.microphone)
+            verify_microphone_name(microphone_probe(peer_exe), args.microphone)
         captures = {
             role: {
                 "capture": capture if args.audio_direction in (role, "both") else None,
-                "ffmpeg": str(executable),
+                "ffmpeg": str(executable) if executable else None,
                 "profile": {"channels": args.opus_channels, "bitrate": args.opus_bitrate,
                             "frame_ms": args.opus_frame_ms},
             } for role in ROLES

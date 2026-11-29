@@ -31,12 +31,12 @@ git -C "$sdk" submodule update --init --recursive
 # Keep source, package archives and build trees in the same workspace for retries.
 system_pc=$(pkg-config --variable pc_path pkg-config)
 export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/lib/x86_64-linux-gnu/pkgconfig:$prefix/lib64/pkgconfig:$system_pc"
-if ! PKG_CONFIG_LIBDIR="${PKG_CONFIG_LIBDIR%:$system_pc}" pkg-config --exists libavconv libavformat libvlc; then
+if ! PKG_CONFIG_LIBDIR="${PKG_CONFIG_LIBDIR%:$system_pc}" pkg-config --exists libavconv libavgrab libavformat libvlc; then
     (cd "$sdk/kymedia" && bash ./build-linux.sh -d -o "$prefix")
 fi
 
 cd "$repo"
-read -r -a source_flags <<< "$(pkg-config --cflags --libs libavconv libavformat)"
+read -r -a source_flags <<< "$(pkg-config --cflags --libs libavconv libavgrab libavformat)"
 read -r -a decoder_flags <<< "$(pkg-config --cflags --libs libavconv)"
 cc -std=c11 -O2 -Wall -Wextra -Werror -pthread native/kyber/avconv_frame_source_probe.c \
     -o "$output/skyber-avconv-frame-probe" "${source_flags[@]}" -lm

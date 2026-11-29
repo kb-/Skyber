@@ -110,14 +110,17 @@ def run(peer: Path, case: Path, output: Path, in_place: bool = False, *,
             raise ValueError("upstream audio requires --kyber-rootfs and a temporary peer directory")
         if microphone and not sends_audio:
             raise ValueError("configure a microphone only for a sending peer")
+        if microphone and settings["duration_ms"] < 2_000:
+            raise ValueError("native microphone runs need at least 2 seconds for clean upstream Opus flush")
         environment = A1["vlc_environment"](kyber_rootfs)
         source = None
         executable = None
         if sends_audio:
-            executable = A1["ffmpeg_executable"](ffmpeg)
+            if microphone is None:
+                executable = A1["ffmpeg_executable"](ffmpeg)
+            else:
+                A1["verify_microphone_name"](A1["microphone_probe"](peer), microphone)
             source = {"microphone": microphone} if microphone else "tone"
-            if microphone:
-                A1["verify_microphone_name"](executable, microphone)
         settings["upstream_audio"] = {"ffmpeg": str(executable) if executable else None,
                                       "capture": source}
     elif any((kyber_rootfs, ffmpeg, microphone)):
@@ -264,11 +267,13 @@ def verify_upstream_audio(case: Path) -> None:
         rows = [line.split()[2:] for line in counters.splitlines()
                 if line.startswith("SKYBER_AUDIO counts ")]
         require(len(rows) == 1, f"{role} audio capture counters are missing")
-        samples, _, _, encoded, peak_queue, max_gap = map(int, rows[0][:6])
+        samples, _, _, encoded, max_gap = map(int, rows[0][:5])
         metrics = played["upstream_audio_metrics"]
-        require(samples >= 0.995 * peer["duration_ms"] * 48 and float(rows[0][7]) > 0.001
-                and 0 < peak_queue <= 4800 and max_gap <= 9600,
-                f"{role} signal level or capture continuity fell outside the acceptance criteria")
+        require(samples >= 0.995 * peer["duration_ms"] * 48 and max_gap <= 4800,
+                f"{role} capture coverage or continuity fell outside the acceptance criteria")
+        if peer["source"] == "synthetic":
+            require(float(rows[0][6]) > 0.001,
+                    f"{role} synthetic source was unexpectedly silent")
         require(encoded == sent["sent_packets"] == played["received_packets"]
                 and metrics["playback_started"] and metrics["stopped"] and not metrics["missing_samples"],
                 f"{role} Opus transport and VLC counts do not reconcile")

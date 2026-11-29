@@ -81,12 +81,17 @@ def verify_overload(command: list[str], fixture: bytes, count: int) -> None:
 
 
 def verify_audio(probe: Path, decoder: Path, ffmpeg: str) -> None:
+    too_short = subprocess.run([
+        str(probe), "--native-microphone", "unopened-test-device", "1000", "1", "64000", "20",
+    ], capture_output=True, timeout=5)
+    if too_short.returncode != 64:
+        raise RuntimeError("native microphone probe did not reject the unsafe one-second flush case")
     command = [str(probe), "--emit", "--nut-audio", "1", "64000", "20"]
-    for silence, gap in ((False, False), (True, False), (False, True)):
+    for silence, gap in ((False, 0), (True, 0), (False, 250_000), (False, 1_620_000)):
         filters = "arealtime"
         if gap:
             # Preserve the source gap on the sample timeline through the encoder.
-            filters = r"asetpts=PTS+gte(N\,19200)*0.25/TB,arealtime"
+            filters = rf"asetpts=PTS+gte(N\,19200)*{gap}/1000000/TB,arealtime"
         with subprocess.Popen([
             ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
             "-i", "sine=frequency=997:sample_rate=48000:samples_per_frame=960",
@@ -111,11 +116,11 @@ def verify_audio(probe: Path, decoder: Path, ffmpeg: str) -> None:
         counters = re.search(r"SKYBER_AUDIO counts (.+)", log)
         if not counters:
             raise RuntimeError(log)
-        samples, silent_samples, gaps, count, peak_queue, max_gap = map(
-            int, counters[1].split()[:6])
+        samples, silent_samples, gaps, count, max_gap = map(
+            int, counters[1].split()[:5])
         if (samples != 48_000 or (silent_samples == samples) != silence or count != 51
-                or not 0 < peak_queue <= 4800 or gaps != int(gap)
-                or max_gap != (12_000 if gap else 0)):
+                or gaps != int(bool(gap))
+                or max_gap != gap * 48_000 // 1_000_000):
             raise RuntimeError(f"unexpected audio counts: {counters[1]}")
         stream = io.BytesIO(data)
         if stream.read(8) != b"SKYAVC01":
@@ -127,7 +132,7 @@ def verify_audio(probe: Path, decoder: Path, ffmpeg: str) -> None:
         packet_pts = [record(stream)[1] for _ in range(count)]
         # The last packet across the discontinuity starts with libopus lookahead
         # from before the gap. The next coded packet reflects the full PTS jump.
-        expected = [index * 20_000 + 1 + (250_000 if gap and index > 20 else 0)
+        expected = [index * 20_000 + 1 + (gap if index > 20 else 0)
                     for index in range(count)]
         if packet_pts != expected or stream.read(1):
             raise RuntimeError(f"Opus timestamps differ from capture timeline: {packet_pts}")
