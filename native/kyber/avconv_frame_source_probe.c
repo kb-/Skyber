@@ -872,10 +872,17 @@ static int create_graph(ProbeGraph *graph) {
     }
     codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     if (audio && graph->live->microphone_name) {
-        char filter_desc[80];
+#ifdef _WIN32
+        const char *timing_options = "";
+#else
+        // Kyber stamps PulseAudio frames on callback arrival, so bursts can
+        // overlap. Let the existing resampler reconcile the sample clock.
+        const char *timing_options = ":async=100";
+#endif
+        char filter_desc[128];
         snprintf(filter_desc, sizeof(filter_desc),
-                 "aresample=osr=48000:ochl=%s:osf=flt",
-                 graph->live->audio_channels == 1 ? "mono" : "stereo");
+                 "aresample=osr=48000:ochl=%s:osf=flt%s",
+                 graph->live->audio_channels == 1 ? "mono" : "stereo", timing_options);
         status = avconv_fg_create(graph->context, &graph->audio_filter,
                                   filter_desc, NULL, 0);
         if (status < 0) goto fail_encoder_init;
