@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Reference A · Source clock</title>
+<style>
+body{background:#121920;color:#ecf4ff;font:3vw system-ui;margin:5vw}
+output{display:block;font: bold 13vw monospace;color:#93efca}
+progress{width:90vw;accent-color:#93efca}
+</style>
+Source elapsed time (ms)
+<output></output>
+<progress max="1000"></progress>
+<script>
+const clock = document.querySelector("output");
+const bar = document.querySelector("progress");
+function draw(t) {
+  clock.textContent = String(Math.floor(t)).padStart(8, "0");
+  bar.value = t % 1000;
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script></html>
