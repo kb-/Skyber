@@ -13,6 +13,7 @@ import sys
 import tomllib
 from datetime import datetime, timezone
 
+RELEASE = "0.30.0"
 ROOT = Path(__file__).resolve().parents[1]
 NETWORKS = tuple(ipaddress.IPv4Network(n) for n in
                  ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
@@ -48,7 +49,7 @@ def inspect_bundle(folder: Path) -> dict[str, object]:
     port = settings.get("kycontroller", {}).get("port", 8080)
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Invalid controller port")
-    return {"local_bundle_sha256": hashes, "local_config_backend": backend,
+    return {"target_release": RELEASE, "local_bundle_sha256": hashes, "local_config_backend": backend,
             "local_config_port": port}
 
 
@@ -69,8 +70,8 @@ def main() -> int:
     parser.add_argument("path", type=Path, help="Desktop bundle folder or timing file for summary")
     parser.add_argument("--server", help="Separate physical LAN server for av")
     parser.add_argument("--port", type=int)
-    parser.add_argument("--confirm-029", action="store_true",
-                        help="Operator verified the stock 0.29.0 release and isolated setup")
+    parser.add_argument("--confirm-release", choices=[RELEASE],
+                        help="Operator verified the stock release and isolated setup")
     args = parser.parse_args()
     if args.mode == "summary":
         print(json.dumps(summarize(args.path), indent=2))
@@ -80,8 +81,8 @@ def main() -> int:
     if args.mode == "check":
         print(json.dumps(report, indent=2))
         return 0
-    if not args.confirm_029:
-        parser.error("Review docs/REFERENCE_A.md and verify the release before --confirm-029")
+    if args.confirm_release != RELEASE:
+        parser.error(f"Verify the bundle and isolated setup before --confirm-release {RELEASE}")
     if args.mode == "av":
         if not args.server or args.server == "127.0.0.1":
             parser.error("av requires a separate --server LAN address")
@@ -103,7 +104,7 @@ def main() -> int:
     out = ROOT / "target" / "reference-a" / start.strftime("%Y%m%dT%H%M%S%fZ")
     out.mkdir(parents=True)
     result = out / "session.json"
-    report.update(mode=args.mode, operator_release="0.29.0", started_utc=start.isoformat(),
+    report.update(mode=args.mode, operator_release=args.confirm_release, started_utc=start.isoformat(),
                   port=port, status="launch requested", media_verified=False)
     result.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"Session record: {result}", flush=True)

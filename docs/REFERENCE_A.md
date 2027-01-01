@@ -7,16 +7,17 @@ relays and KyberNow patches. Keep webcam, microphone and duplex results separate
 ## Prepare
 
 1. Obtain the official [Windows desktop client/server ZIP](https://gitlab.com/kyber/apps/kyber-desktop/-/releases)
-   for 0.29.0. Verify the release, provenance and any published checksums.
-   Record the archive SHA-256 with Get-FileHash. The SDK target is
-   ebca32a08f6488ea23750943ded52119efd584d6. Record the desktop build and SDK
-   mapping if available. Mark parity unknown if the release lacks build metadata.
+   for 0.30.0. Verify the release, provenance and any published checksums.
+   Record the archive SHA-256 with Get-FileHash. See the
+   [0.30.0 release notes](https://docs.kyber.tech/blog/kyber-0-30-0/).
+   Use the same release on both machines. Skyber's separate SDK build remains
+   pinned to 0.29.0. Never copy those DLLs into this bundle or claim SDK parity.
    Stop if the version is unavailable. The existing build-kyber-windows.ps1
    builds dependencies and a client library only. Do not start kyavserver.exe directly.
 2. Extract into a dedicated local folder. From the repository root with Python 3.11+:
 
 ~~~powershell
-$bundle = 'C:\Kyber\0.29.0'
+$bundle = 'C:\Kyber\0.30.0'
 py -3.13 scripts/reference_a.py check $bundle
 ~~~
 
@@ -43,7 +44,7 @@ Resolve discrepancies before launching. Never mix binaries from different builds
 
 ~~~powershell
 Start-Process .\scripts\reference_a_clock.html
-py -3.13 scripts/reference_a.py video $bundle --confirm-029
+py -3.13 scripts/reference_a.py video $bundle --confirm-release 0.30.0
 ~~~
 
 Authenticate interactively. This follows the [pinned localhost guidance](https://gitlab.com/kyber/core/kyctl/-/blob/92c632f9e889917a34aaa7697fb88b4991054b1c/README.md#L199)
@@ -60,7 +61,7 @@ clock on the server only. Replace the example address with the server LAN IP.
 Never connect back to the same PC via its LAN address or an alias.
 
 ~~~powershell
-py -3.13 scripts/reference_a.py av $bundle --server 192.168.1.20 --confirm-029
+py -3.13 scripts/reference_a.py av $bundle --server 192.168.1.20 --confirm-release 0.30.0
 ~~~
 
 Use --port for a nonstandard port. Play a local synchronized flash/click test
@@ -72,7 +73,7 @@ from its folder as administrator. Confirm it is gone before restoring networking
 
 ## Measurements
 
-Run shipped media defaults first. If supported by the 0.29.0 bundle, compare
+Run shipped media defaults first. If supported by the 0.30.0 bundle, compare
 txproto and libavconv via the bundled [kyavserver] backend setting, restarting
 the service between runs. Check logs for the effective backend and hardware
 codec. Keep resolution, refresh rate, encoder, bitrate and network fixed where

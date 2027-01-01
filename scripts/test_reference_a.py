@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +33,13 @@ class ReferenceTests(unittest.TestCase):
             for name in ("client.exe", "controller.exe", "kyavserver.exe"):
                 (root / name).write_bytes(b"fixture")
             info = inspect_bundle(root)
+            self.assertEqual(info["target_release"], "0.30.0")
+            self.assertNotIn("operator_release", info)
+            script = Path(__file__).with_name("reference_a.py")
+            for flags in ([], ["--confirm-029"], ["--confirm-release", "0.29.0"]):
+                result = subprocess.run([sys.executable, str(script), "video", tmp, *flags],
+                                        capture_output=True, check=False)
+                self.assertEqual(result.returncode, 2)
             self.assertEqual(info["local_config_port"], 8090)
             self.assertEqual(info["local_config_backend"], "txproto")
             self.assertNotIn("sensitive", str(info))
